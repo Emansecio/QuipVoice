@@ -1,0 +1,16 @@
+namespace quip_voice.dictation
+
+test "smart capitalization adapts to prefix and suffix" {
+    assert detect_cap_context("") == .SentenceStart
+    assert detect_cap_context("Tudo certo. ") == .SentenceStart
+    assert detect_cap_context("Vamos testar ") == .Continuation
+
+    let cont = format_for_delivery("Isso funciona bem.", "Eu acho que ", "", false, [])
+    assert cont == "isso funciona bem."
+
+    let proper = format_for_delivery("Supabase esta rapido.", "Usando ", "", false, ["Supabase"])
+    assert proper == "Supabase esta rapido."
+
+    let mid = format_for_delivery("rapido.", "falei ", "demais hoje", false, [])
+    assert mid == "rapido "
+}

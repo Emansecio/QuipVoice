@@ -1,0 +1,135 @@
+namespace quip_voice.ui
+
+priv fn draw_nav_item(
+    mut v: ui.View<Msg>,
+    key: str,
+    symbol: str,
+    label: str,
+    badge_count: u64,
+    active: bool,
+    tab: Tab,
+) {
+    let row_st = if active {
+        v.style(ui.Style {
+            bg: .Some(bg_surface_3()),
+            hover_bg: .Some(bg_surface_3()),
+            pressed_bg: .Some(bg_surface_4()),
+            radius: 9.0,
+            pad: ui.Insets.xy(10.0, 8.0),
+        })
+    } else {
+        v.style(ui.Style {
+            bg: .Some(ui.Color.clear()),
+            hover_bg: .Some(bg_surface_2()),
+            pressed_bg: .Some(bg_surface_3()),
+            radius: 9.0,
+            pad: ui.Insets.xy(10.0, 8.0),
+        })
+    }
+    let icon_st = v.style(ui.Style {
+        color: .Some(if active { accent_blue_text() } else { text_secondary() }),
+    })
+    let lbl_st = v.style(ui.Style {
+        color: .Some(if active { text_display() } else { text_secondary() }),
+        font: if active { font_sm_medium() } else { font_sm() },
+    })
+
+    v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: 34.0 }, gap: 10.0, align: .Center, style: row_st }) { mut v =>
+        v.on_click(Msg.SelectTab { tab })
+        v.icon_styled("${key}_ic", symbol, ui.Size { w: 15.0, h: 15.0 }, ui.IconSpec { weight: 1u8, pt_size: 14.0 }, icon_st)
+        v.text_box("${key}_lbl", label, .Fill, .Hug, lbl_st)
+        if badge_count > 0u64 {
+            let b_st = v.style(ui.Style {
+                bg: .Some(accent_tint_bg()),
+                corners: .Capsule,
+                pad: ui.Insets.xy(7.0, 2.0),
+            })
+            let bt_st = v.style(ui.Style { color: .Some(accent_blue_text()), font: font_xs_medium() })
+            v.row("${key}_badge", ui.Box { w: .Hug, h: .Hug, align: .Center, style: b_st }) { mut v =>
+                v.text("${key}_bt", "$badge_count", bt_st)
+            }
+        }
+    }
+}
+
+pub fn draw_sidebar(s: AppState, mut v: ui.View<Msg>) {
+    let sb_st = style_sidebar(mut v)
+    let brand_mark_st = v.style(ui.Style {
+        bg: .Some(cta_from()),
+        gradient: .Some(ui.Gradient { from: cta_from(), to: cta_to(), vertical: false, rim_alpha: 0.15 }),
+        corners: .Capsule,
+        pad: ui.Insets.xy(7.0, 5.0),
+    })
+    let brand_icon_st = v.style(ui.Style { color: .Some(text_display()) })
+    let brand_lbl_st = v.style(ui.Style { color: .Some(text_display()), font: font_brand() })
+    let footer_card_st = v.style(ui.Style {
+        bg: .Some(bg_surface_2()),
+        radius: 10.0,
+        pad: ui.Insets.all(10.0),
+        border_w: 1.0,
+        border: .Some(border_subtle()),
+    })
+    let muted_st = style_muted(mut v)
+    let mono_st = style_mono_muted(mut v)
+
+    v.col("sidebar", ui.Box { w: .Fixed { pt: 212.0 }, h: .Fill, gap: 14.0, justify: .SpaceBetween, style: sb_st }) { mut v =>
+        v.col("sb_top", ui.Box { w: .Fill, h: .Hug, gap: 18.0 }) { mut v =>
+            // Quip identity mark (centered strictly on Quip)
+            v.row("sb_brand", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
+                v.row("sb_mark", ui.Box { w: .Hug, h: .Hug, align: .Center, style: brand_mark_st }) { mut v =>
+                    v.icon_styled("sb_wave", "waveform", ui.Size { w: 14.0, h: 14.0 }, ui.IconSpec { weight: 2u8, pt_size: 13.0 }, brand_icon_st)
+                }
+                v.text("sb_name", "Quip", brand_lbl_st)
+            }
+
+            // 4 navigation tabs (no Lab per user request)
+            v.col("sb_nav", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+                draw_nav_item(mut v, "nav_settings", "slider.horizontal.3", "Configurações", 0u64, s.active_tab == .Settings, .Settings)
+                draw_nav_item(mut v, "nav_models", "cpu", "Modelos", 0u64, s.active_tab == .Models, .Models)
+                draw_nav_item(mut v, "nav_history", "clock.arrow.circlepath", "Histórico", 0u64, s.active_tab == .History, .History)
+                draw_nav_item(mut v, "nav_memory", "brain", "Memória", s.lexicon.auto_corrections.len(), s.active_tab == .Memory, .Memory)
+            }
+        }
+
+        // Quiet bottom TinyASR runtime status
+        v.col("sb_footer", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: footer_card_st }) { mut v =>
+            let state_lbl = if s.phase == .Recording {
+                "Ouvindo…"
+            } else if s.phase == .Finalizing {
+                "Finalizando…"
+            } else if s.engine.state == "ready" {
+                "TinyASR ativo"
+            } else if s.engine.state == "loading" {
+                "Carregando…"
+            } else if s.engine.state == "error" {
+                "Erro no motor"
+            } else {
+                "Standby"
+            }
+            let dot_color = if s.phase == .Recording || s.phase == .Finalizing {
+                spectral_blue()
+            } else if s.engine.state == "ready" {
+                status_ok()
+            } else if s.engine.state == "error" {
+                status_err()
+            } else {
+                text_muted()
+            }
+            let dot_st = v.style(ui.Style { bg: .Some(dot_color), corners: .Circle })
+            let state_st = v.style(ui.Style { color: .Some(text_primary()), font: font_xs_medium() })
+
+            v.row("sb_st_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                v.rect("sb_dot", ui.Box { w: .Fixed { pt: 7.0 }, h: .Fixed { pt: 7.0 }, style: dot_st })
+                v.text_box("sb_st_lbl", state_lbl, .Fill, .Hug, state_st)
+            }
+            let ram_int = s.engine.ram_mb.to_u64()
+            v.row("sb_meta_row", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
+                v.text("sb_meta_key", "Option esq.", muted_st)
+                v.text("sb_meta_ram", "${ram_int} MB", mono_st)
+            }
+            if !s.perms.mic || !s.perms.accessibility {
+                v.text("sb_perm_hint", "Permissões pendentes", muted_st)
+            }
+        }
+    }
+}

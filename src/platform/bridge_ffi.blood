@@ -1,0 +1,264 @@
+namespace quip_voice.platform
+
+pub const EV_NONE: u32 = 0u32
+pub const EV_PTT_DOWN: u32 = 1u32
+pub const EV_PTT_UP: u32 = 2u32
+pub const EV_PTT_CANCEL: u32 = 3u32
+pub const EV_LIVE_UPDATE: u32 = 4u32
+pub const EV_FINAL_READY: u32 = 5u32
+pub const EV_CORRECTION_OBSERVED: u32 = 6u32
+pub const EV_TRAY_SHOW: u32 = 7u32
+pub const EV_TRAY_QUIT: u32 = 8u32
+pub const EV_ENGINE_STATE: u32 = 9u32
+pub const EV_MODEL_DOWNLOAD: u32 = 10u32
+
+pub const DELIVER_PASTED: u32 = 1u32
+pub const DELIVER_CLIPBOARD: u32 = 2u32
+
+pub extern service BridgeSys {
+    fn init(models_dir: [u8], assets_dir: [u8]) -> i32 = "quip_bridge_init"
+    fn shutdown() = "quip_bridge_shutdown"
+    fn wake_fd() -> i32 = "quip_bridge_wake_fd"
+    fn poll_event(mut buf: [u8]) -> u64 = "quip_bridge_poll_event"
+    fn permissions() -> u32 = "quip_bridge_permissions"
+    fn request_mic_permission() = "quip_bridge_request_mic_permission"
+    fn open_privacy_pane(kind: i32) = "quip_bridge_open_privacy_pane"
+    fn list_mics(mut buf: [u8]) -> i32 = "quip_bridge_list_mics"
+    fn set_mic(uid: [u8]) = "quip_bridge_set_mic"
+    fn get_wave_bars(mut bars: [f32]) = "quip_bridge_get_wave_bars"
+    fn configure_asr(pack_id: [u8], lang_mode: [u8], standby_idle_sec: i32, sound_cues: i32) = "quip_bridge_configure_asr"
+    fn set_bias_context(title: [u8], caption: [u8], desc: [u8]) = "quip_bridge_set_bias_context"
+    fn prewarm_asr() = "quip_bridge_prewarm_asr"
+    fn hibernate_asr() = "quip_bridge_hibernate_asr"
+    fn engine_status(mut buf: [u8]) -> i32 = "quip_bridge_engine_status"
+    fn unpack_bundled_models() -> i32 = "quip_bridge_unpack_bundled_models"
+    fn download_pack(pack_id: [u8], url: [u8]) = "quip_bridge_download_pack"
+    fn begin_capture() = "quip_bridge_begin_capture"
+    fn finish_capture() = "quip_bridge_finish_capture"
+    fn cancel_capture() = "quip_bridge_cancel_capture"
+    fn get_live_preview(mut buf: [u8]) -> i32 = "quip_bridge_get_live_preview"
+    fn deliver_text(text: [u8], auto_watch: i32, mut out_app: [u8]) -> u64 = "quip_bridge_deliver_text"
+    fn copy_clipboard(text: [u8]) = "quip_bridge_copy_clipboard"
+    fn set_tray_state(state: i32) = "quip_bridge_set_tray_state"
+    fn reveal_path(path: [u8]) = "quip_bridge_reveal_path"
+    fn activate_app() = "quip_bridge_activate_app"
+    fn play_cue(kind: i32) = "quip_bridge_play_cue"
+    fn get_home_dir(mut buf: [u8]) -> i32 = "quip_bridge_get_home_dir"
+    fn now_ms() -> i64 = "quip_bridge_now_ms"
+    fn get_focused_context(mut buf: [u8]) -> i32 = "quip_bridge_get_focused_context"
+    fn overlay_origin(w: f32, h: f32, mut xy: [f32]) = "quip_bridge_overlay_origin"
+    fn relaunch_app() = "quip_bridge_relaunch_app"
+    fn trim_memory() = "quip_bridge_trim_memory"
+}
+
+pub struct BridgeEvent {
+    pub kind: u32
+    pub payload: str
+}
+
+pub struct DeliverResult {
+    pub mode: u32
+    pub app_label: str
+}
+
+@derive(Copy, Eq)
+pub struct Permissions {
+    pub mic: bool = false
+    pub accessibility: bool = false
+    pub input_monitoring: bool = false
+}
+
+priv fn make_buf(cap: u64) -> Vec<u8> {
+    let buf: Vec<u8> = Vec.with_capacity(cap)
+    let i: u64 = 0u64
+    while i < cap {
+        buf.push(0u8)
+        i += 1u64
+    }
+    move buf
+}
+
+priv fn bytes_to_str(buf: Vec<u8>, n: u64) -> str {
+    if n == 0u64 { return "" }
+    let limit = if n < buf.len() { n } else { buf.len() }
+    let slice = buf.view_of()[0u64..limit]
+    try { std.text.from_utf8_slice(slice)? } catch { std.Malformed { .. } => "" }
+}
+
+pub fn init_bridge(models_dir: str, assets_dir: str) -> bool needs { BridgeSys } {
+    let m = std.bytes.of_str(models_dir)
+    let a = std.bytes.of_str(assets_dir)
+    BridgeSys.init(m.view_of(), a.view_of()) != 0i32
+}
+
+pub fn shutdown_bridge() needs { BridgeSys } {
+    BridgeSys.shutdown()
+}
+
+pub fn wake_fd() -> i32 needs { BridgeSys } {
+    BridgeSys.wake_fd()
+}
+
+pub fn alloc_poll_buf() -> Vec<u8> {
+    make_buf(16384u64)
+}
+
+pub fn poll_event_into(mut buf: Vec<u8>) -> BridgeEvent needs { BridgeSys } {
+    let cap = buf.len()
+    let packed = BridgeSys.poll_event(mut buf.items.slice_mut(0u64, cap))
+    let kind = (packed >> 32u64).to_u32()
+    let len = (packed & 0xFFFFFFFFu64)
+    BridgeEvent { kind, payload: bytes_to_str(buf, len) }
+}
+
+pub fn poll_event() -> BridgeEvent needs { BridgeSys } {
+    let buf = make_buf(16384u64)
+    poll_event_into(mut buf)
+}
+
+pub fn read_permissions() -> Permissions needs { BridgeSys } {
+    let mask = BridgeSys.permissions()
+    Permissions {
+        mic: (mask & 1u32) != 0u32,
+        accessibility: (mask & 2u32) != 0u32,
+        input_monitoring: (mask & 4u32) != 0u32,
+    }
+}
+
+pub fn request_mic() needs { BridgeSys } {
+    BridgeSys.request_mic_permission()
+}
+
+pub fn open_privacy(kind: i32) needs { BridgeSys } {
+    BridgeSys.open_privacy_pane(kind)
+}
+
+pub fn list_mics_json() -> str needs { BridgeSys } {
+    let buf = make_buf(8192u64)
+    let n = BridgeSys.list_mics(mut buf.items.slice_mut(0u64, 8192u64))
+    let len = if n > 0i32 { n.to_u64() } else { 0u64 }
+    bytes_to_str(buf, len)
+}
+
+pub fn set_mic(uid: str) needs { BridgeSys } {
+    let b = std.bytes.of_str(uid)
+    BridgeSys.set_mic(b.view_of())
+}
+
+pub fn read_wave_bars_into(mut bars: Vec<f32>) needs { BridgeSys } {
+    let n = bars.len()
+    if n > 0u64 {
+        BridgeSys.get_wave_bars(mut bars.items.slice_mut(0u64, n))
+    }
+}
+
+pub fn read_wave_bars() -> Vec<f32> needs { BridgeSys } {
+    let bars: Vec<f32> = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    read_wave_bars_into(mut bars)
+    move bars
+}
+
+pub fn configure_asr(pack_id: str, lang_mode: str, standby_idle_sec: i32, sound_cues: bool) needs { BridgeSys } {
+    let p = std.bytes.of_str(pack_id)
+    let l = std.bytes.of_str(lang_mode)
+    BridgeSys.configure_asr(p.view_of(), l.view_of(), standby_idle_sec, if sound_cues { 1i32 } else { 0i32 })
+}
+
+pub fn set_bias_context(title: str, caption: str, desc: str) needs { BridgeSys } {
+    let t = std.bytes.of_str(title)
+    let c = std.bytes.of_str(caption)
+    let d = std.bytes.of_str(desc)
+    BridgeSys.set_bias_context(t.view_of(), c.view_of(), d.view_of())
+}
+
+pub fn prewarm_asr() needs { BridgeSys } {
+    BridgeSys.prewarm_asr()
+}
+
+pub fn hibernate_asr() needs { BridgeSys } {
+    BridgeSys.hibernate_asr()
+}
+
+pub fn engine_status_json() -> str needs { BridgeSys } {
+    let buf = make_buf(4096u64)
+    let n = BridgeSys.engine_status(mut buf.items.slice_mut(0u64, 4096u64))
+    let len = if n > 0i32 { n.to_u64() } else { 0u64 }
+    bytes_to_str(buf, len)
+}
+
+pub fn download_pack(pack_id: str, url: str) needs { BridgeSys } {
+    let p = std.bytes.of_str(pack_id)
+    let u = std.bytes.of_str(url)
+    BridgeSys.download_pack(p.view_of(), u.view_of())
+}
+
+pub fn begin_capture() needs { BridgeSys } {
+    BridgeSys.begin_capture()
+}
+
+pub fn finish_capture() needs { BridgeSys } {
+    BridgeSys.finish_capture()
+}
+
+pub fn cancel_capture() needs { BridgeSys } {
+    BridgeSys.cancel_capture()
+}
+
+pub fn deliver_text(text: str, auto_watch: bool) -> DeliverResult needs { BridgeSys } {
+    let t = std.bytes.of_str(text)
+    let app_buf = make_buf(512u64)
+    let packed = BridgeSys.deliver_text(
+        t.view_of(),
+        if auto_watch { 1i32 } else { 0i32 },
+        mut app_buf.items.slice_mut(0u64, 512u64)
+    )
+    let mode = (packed >> 32u64).to_u32()
+    let len = (packed & 0xFFFFFFFFu64)
+    DeliverResult { mode, app_label: bytes_to_str(app_buf, len) }
+}
+
+pub fn copy_clipboard(text: str) needs { BridgeSys } {
+    let t = std.bytes.of_str(text)
+    BridgeSys.copy_clipboard(t.view_of())
+}
+
+pub fn reveal_path(path: str) needs { BridgeSys } {
+    let p = std.bytes.of_str(path)
+    BridgeSys.reveal_path(p.view_of())
+}
+
+pub fn activate_app() needs { BridgeSys } {
+    BridgeSys.activate_app()
+}
+
+pub fn home_dir() -> str needs { BridgeSys } {
+    let buf = make_buf(1024u64)
+    let n = BridgeSys.get_home_dir(mut buf.items.slice_mut(0u64, 1024u64))
+    let len = if n > 0i32 { n.to_u64() } else { 0u64 }
+    bytes_to_str(buf, len)
+}
+
+pub fn now_ms() -> i64 needs { BridgeSys } {
+    BridgeSys.now_ms()
+}
+
+pub fn focused_context_json() -> str needs { BridgeSys } {
+    let buf = make_buf(2048u64)
+    let n = BridgeSys.get_focused_context(mut buf.items.slice_mut(0u64, 2048u64))
+    let len = if n > 0i32 { n.to_u64() } else { 0u64 }
+    bytes_to_str(buf, len)
+}
+
+pub fn overlay_origin(w: f32, h: f32) -> (f32, f32) needs { BridgeSys } {
+    let xy: Vec<f32> = [660.0, 28.0]
+    BridgeSys.overlay_origin(w, h, mut xy.items.slice_mut(0u64, 2u64))
+    (xy[0u64], xy[1u64])
+}
+
+pub fn relaunch_app() needs { BridgeSys } {
+    BridgeSys.relaunch_app()
+}
+
+pub fn trim_memory() needs { BridgeSys } {
+    BridgeSys.trim_memory()
+}

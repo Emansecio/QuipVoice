@@ -1,0 +1,247 @@
+namespace quip_voice.ui
+
+// ---------------------------------------------------------------------------
+// Google Luminous Design tokens (Dark Luminous, Operate mode)
+// ---------------------------------------------------------------------------
+
+pub fn bg_canvas() -> ui.Color { ui.Color.from_rgb(0x050507u32, 1.0) }
+pub fn bg_surface_1() -> ui.Color { ui.Color.from_rgb(0x0E0F12u32, 1.0) }
+pub fn bg_surface_2() -> ui.Color { ui.Color.from_rgb(0x16181Du32, 1.0) }
+pub fn bg_surface_3() -> ui.Color { ui.Color.from_rgb(0x1F2229u32, 1.0) }
+pub fn bg_surface_4() -> ui.Color { ui.Color.from_rgb(0x282C35u32, 1.0) }
+pub fn bg_pill_glass() -> ui.Color { ui.Color.from_rgb(0x16181Du32, 0.94) }
+
+pub fn border_subtle() -> ui.Color { ui.Color.from_rgb(0xFFFFFFu32, 0.045) }
+pub fn border_hover() -> ui.Color { ui.Color.from_rgb(0xFFFFFFu32, 0.10) }
+pub fn border_strong() -> ui.Color { ui.Color.from_rgb(0xFFFFFFu32, 0.16) }
+
+pub fn text_display() -> ui.Color { ui.Color.from_rgb(0xF8F9FAu32, 1.0) }
+pub fn text_primary() -> ui.Color { ui.Color.from_rgb(0xE8EAEDu32, 1.0) }
+pub fn text_secondary() -> ui.Color { ui.Color.from_rgb(0x9AA0A6u32, 1.0) }
+pub fn text_muted() -> ui.Color { ui.Color.from_rgb(0x8E959Eu32, 1.0) }
+
+// Gemini Core spectral & WCAG AA accessible text accents
+pub fn accent_blue_text() -> ui.Color { ui.Color.from_rgb(0x8AB4F8u32, 1.0) }
+pub fn accent_violet_text() -> ui.Color { ui.Color.from_rgb(0xC4B5FDu32, 1.0) }
+pub fn spectral_blue() -> ui.Color { ui.Color.from_rgb(0x4285F4u32, 1.0) }
+pub fn spectral_violet() -> ui.Color { ui.Color.from_rgb(0x8B5CF6u32, 1.0) }
+pub fn cta_from() -> ui.Color { ui.Color.from_rgb(0x2563EBu32, 1.0) }
+pub fn cta_to() -> ui.Color { ui.Color.from_rgb(0x7C3AEDu32, 1.0) }
+
+pub fn status_ok() -> ui.Color { ui.Color.from_rgb(0x81C995u32, 1.0) }
+pub fn status_warn() -> ui.Color { ui.Color.from_rgb(0xFDD663u32, 1.0) }
+pub fn status_err() -> ui.Color { ui.Color.from_rgb(0xF28B82u32, 1.0) }
+pub fn status_ok_bg() -> ui.Color { ui.Color.from_rgb(0x81C995u32, 0.14) }
+pub fn status_warn_bg() -> ui.Color { ui.Color.from_rgb(0xFDD663u32, 0.14) }
+pub fn status_err_bg() -> ui.Color { ui.Color.from_rgb(0xF28B82u32, 0.16) }
+pub fn accent_tint_bg() -> ui.Color { ui.Color.from_rgb(0x4285F4u32, 0.16) }
+
+// ---------------------------------------------------------------------------
+// Typography scale (3 primary steps + xs strictly for metadata/compact controls)
+// ---------------------------------------------------------------------------
+
+pub fn font_brand() -> ui.Font { ui.Font.sized(18.0, ui.FACE_SEMIBOLD) }
+pub fn font_page_title() -> ui.Font { ui.Font.sized(22.0, ui.FACE_SEMIBOLD) }
+pub fn font_section() -> ui.Font { ui.Font.sized(15.0, ui.FACE_MEDIUM) }
+pub fn font_body() -> ui.Font { ui.Font.sized(14.0, ui.FACE_REGULAR) }
+pub fn font_body_medium() -> ui.Font { ui.Font.sized(14.0, ui.FACE_MEDIUM) }
+pub fn font_sm() -> ui.Font { ui.Font.sized(13.0, ui.FACE_REGULAR) }
+pub fn font_sm_medium() -> ui.Font { ui.Font.sized(13.0, ui.FACE_MEDIUM) }
+pub fn font_xs() -> ui.Font { ui.Font.sized(12.0, ui.FACE_REGULAR) }
+pub fn font_xs_medium() -> ui.Font { ui.Font.sized(12.0, ui.FACE_MEDIUM) }
+pub fn font_mono_xs() -> ui.Font { ui.Font.sized(12.0, ui.FACE_TABULAR_MONO) }
+
+// ---------------------------------------------------------------------------
+// Reusable Luminous styles
+// ---------------------------------------------------------------------------
+
+pub fn style_canvas<Msg>(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style { bg: .Some(bg_canvas()) })
+}
+
+pub fn style_sidebar<Msg>(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(bg_surface_1()),
+        pad: ui.Insets { left: 12.0, top: 44.0, right: 12.0, bottom: 14.0, specified: true },
+    })
+}
+
+pub fn style_surface_card<Msg>(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(bg_surface_2()),
+        radius: 14.0,
+        pad: ui.Insets.all(16.0),
+        border_w: 1.0,
+        border: .Some(border_subtle()),
+    })
+}
+
+pub fn style_surface_card_active<Msg>(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(bg_surface_2()),
+        radius: 14.0,
+        pad: ui.Insets.all(16.0),
+        border_w: 1.5,
+        border: .Some(spectral_blue()),
+        shadow_blur: 20.0,
+        shadow_dy: 4.0,
+        shadow_alpha: 0.25,
+    })
+}
+
+pub fn style_title<Msg>(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style { color: .Some(text_display()), font: font_page_title() })
+}
+
+pub fn style_section_title<Msg>(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style { color: .Some(text_display()), font: font_section() })
+}
+
+pub fn style_body<Msg>(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style { color: .Some(text_primary()), font: font_body() })
+}
+
+pub fn style_body_medium<Msg>(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style { color: .Some(text_display()), font: font_body_medium() })
+}
+
+pub fn style_secondary<Msg>(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style { color: .Some(text_secondary()), font: font_sm() })
+}
+
+pub fn style_muted<Msg>(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style { color: .Some(text_muted()), font: font_xs() })
+}
+
+pub fn style_mono_muted<Msg>(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style { color: .Some(text_muted()), font: font_mono_xs() })
+}
+
+pub fn style_accent_text<Msg>(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style { color: .Some(accent_blue_text()), font: font_xs_medium() })
+}
+
+// Compact tonal button (30-32px desktop, border: 0 + subtle tonal elevation)
+pub fn style_btn_tonal<Msg>(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(bg_surface_3()),
+        hover_bg: .Some(bg_surface_4()),
+        pressed_bg: .Some(bg_surface_4()),
+        color: .Some(text_primary()),
+        font: font_sm_medium(),
+        radius: 8.0,
+        pad: ui.Insets.xy(12.0, 6.0),
+        shadow_blur: 6.0,
+        shadow_dy: 2.0,
+        shadow_alpha: 0.25,
+    })
+}
+
+pub fn style_btn_chip<Msg>(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(bg_surface_3()),
+        hover_bg: .Some(bg_surface_4()),
+        pressed_bg: .Some(bg_surface_4()),
+        color: .Some(text_primary()),
+        font: font_xs_medium(),
+        radius: 8.0,
+        pad: ui.Insets.xy(10.0, 5.0),
+        shadow_blur: 4.0,
+        shadow_dy: 1.0,
+        shadow_alpha: 0.2,
+    })
+}
+
+pub fn style_btn_chip_active<Msg>(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(accent_tint_bg()),
+        hover_bg: .Some(accent_tint_bg()),
+        pressed_bg: .Some(accent_tint_bg()),
+        color: .Some(accent_blue_text()),
+        font: font_xs_medium(),
+        radius: 8.0,
+        pad: ui.Insets.xy(10.0, 5.0),
+    })
+}
+
+pub fn style_btn_primary<Msg>(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(cta_from()),
+        hover_bg: .Some(cta_to()),
+        pressed_bg: .Some(cta_from()),
+        gradient: .Some(ui.Gradient { from: cta_from(), to: cta_to(), vertical: false, rim_alpha: 0.12 }),
+        color: .Some(text_display()),
+        font: font_sm_medium(),
+        radius: 8.0,
+        pad: ui.Insets.xy(14.0, 6.0),
+        shadow_blur: 10.0,
+        shadow_dy: 3.0,
+        shadow_alpha: 0.35,
+    })
+}
+
+pub fn style_btn_danger<Msg>(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(status_err_bg()),
+        hover_bg: .Some(ui.Color.from_rgb(0xF28B82u32, 0.24)),
+        pressed_bg: .Some(status_err_bg()),
+        color: .Some(status_err()),
+        font: font_xs_medium(),
+        radius: 8.0,
+        pad: ui.Insets.xy(10.0, 5.0),
+    })
+}
+
+pub fn style_input_field<Msg>(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(bg_surface_1()),
+        hover_bg: .Some(bg_surface_1()),
+        border_w: 1.0,
+        border: .Some(border_subtle()),
+        hover_border: .Some(border_hover()),
+        pressed_border: .Some(spectral_blue()),
+        color: .Some(text_display()),
+        caret_ink: .Some(spectral_blue()),
+        font: font_sm(),
+        radius: 8.0,
+        pad: ui.Insets.xy(10.0, 7.0),
+    })
+}
+
+pub fn draw_status_pill<Msg>(mut v: ui.View<Msg>, key: str, label: str, ok: bool, warn: bool) {
+    let fg = if ok { status_ok() } else if warn { status_warn() } else { status_err() }
+    let bg = if ok { status_ok_bg() } else if warn { status_warn_bg() } else { status_err_bg() }
+    let st = v.style(ui.Style {
+        bg: .Some(bg),
+        corners: .Capsule,
+        pad: ui.Insets.xy(9.0, 3.0),
+    })
+    let txt_st = v.style(ui.Style { color: .Some(fg), font: font_xs_medium() })
+    v.row(key, ui.Box { w: .Hug, h: .Hug, align: .Center, style: st }) { mut v =>
+        v.text("${key}_lbl", label, txt_st)
+    }
+}
+
+pub fn draw_toggle_row<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    title: str,
+    subtitle: str,
+    checked: bool,
+    move msg: Msg,
+) {
+    let title_st = style_body_medium(mut v)
+    let sub_st = style_secondary(mut v)
+    v.row(key, ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+        v.col("${key}_txt", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+            v.text_box("${key}_t", title, .Fill, .Hug, title_st)
+            v.text_box("${key}_s", subtitle, .Fill, .Hug, sub_st)
+        }
+        ui.kit.switch(mut v, "${key}_sw", "", checked, move msg, ui.tokens.Theme.Dark)
+    }
+}
+
+pub fn draw_divider<Msg>(mut v: ui.View<Msg>, key: str) {
+    let st = v.style(ui.Style { bg: .Some(border_subtle()) })
+    v.rect(key, ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: st })
+}

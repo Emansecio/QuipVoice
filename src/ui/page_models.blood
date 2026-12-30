@@ -1,0 +1,105 @@
+namespace quip_voice.ui
+
+pub fn draw_models_page(s: AppState, mut v: ui.View<Msg>) needs { std.sys.Fs } {
+    let title_st = style_title(mut v)
+    let sec_st = style_section_title(mut v)
+    let body_st = style_body_medium(mut v)
+    let sub_st = style_secondary(mut v)
+    let muted_st = style_muted(mut v)
+    let mono_st = style_mono_muted(mut v)
+    let card_st = style_surface_card(mut v)
+    let btn_tonal = style_btn_tonal(mut v)
+    let btn_primary = style_btn_primary(mut v)
+    let chip_st = style_btn_chip(mut v)
+
+    v.scroll("models_scroll", ui.Box { w: .Fill, h: .Fill, gap: 16.0, pad: ui.Insets { left: 28.0, top: 32.0, right: 28.0, bottom: 28.0, specified: true } }) { mut v =>
+        // Page header
+        v.row("mod_hdr", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
+            v.col("mod_hl", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+                v.text("mod_title", "Modelos", title_st)
+                v.text("mod_sub", "Motor local TinyASR (Zipformer INT4) acelerado por SIMD nos núcleos Apple Silicon.", sub_st)
+            }
+            v.button_styled("btn_reveal_mod", "Abrir pasta", btn_tonal, Msg.RevealModelsDir)
+        }
+
+        // Runtime status & memory card
+        v.col("card_eng", ui.Box { w: .Fill, h: .Hug, gap: 14.0, style: card_st }) { mut v =>
+            v.row("eng_top", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
+                v.col("eng_l", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+                    v.text("eng_t", "Motor TinyASR v${s.engine.version}", sec_st)
+                    let ram_u = s.engine.ram_mb.to_u64()
+                    v.text("eng_meta", "Pacote ativo: ${s.config.active_pack_id}, RAM: ${ram_u} MB", mono_st)
+                }
+                let is_ready = s.engine.state == "ready"
+                let is_err = s.engine.state == "error"
+                let pill_lbl = if is_ready {
+                    "Carregado"
+                } else if s.engine.state == "loading" {
+                    "Carregando…"
+                } else if is_err {
+                    "Erro"
+                } else {
+                    "Standby"
+                }
+                draw_status_pill(mut v, "eng_pill", pill_lbl, is_ready, !is_ready && !is_err)
+            }
+
+            if !s.engine.error.is_empty() {
+                v.text_box("eng_err", s.engine.error, .Fill, .Hug, v.style(ui.Style { color: .Some(status_err()), font: font_sm() }))
+            }
+
+            draw_divider(mut v, "eng_div")
+
+            // Auxiliary components row (Silero VAD, TinyLID, TinyPar)
+            v.row("aux_row", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+                v.row("aux_badges", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                    draw_status_pill(mut v, "aux_vad", "Silero VAD", s.engine.has_vad, !s.engine.has_vad)
+                    draw_status_pill(mut v, "aux_lid", "TinyLID", s.engine.has_lid, true)
+                    draw_status_pill(mut v, "aux_par", "TinyPar", s.engine.has_para, !s.engine.has_para)
+                }
+                v.row("aux_btns", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                    v.button_styled("btn_prewarm", "Aquecer modelo", btn_primary, Msg.PrewarmModel)
+                    v.button_styled("btn_hib", "Hibernar RAM", btn_tonal, Msg.HibernateModel)
+                }
+            }
+        }
+
+        // TinyASR packs catalog
+        v.col("card_packs", ui.Box { w: .Fill, h: .Hug, gap: 12.0, style: card_st }) { mut v =>
+            v.text("packs_t", "Pacotes TinyASR disponíveis", sec_st)
+            let i: u64 = 0u64
+            while i < s.catalog.len() {
+                if i > 0u64 {
+                    draw_divider(mut v, "pk_div_$i")
+                }
+                let pack = s.catalog[i].clone()
+                let is_active = s.config.active_pack_id == pack.id
+                let is_installed = pack.bundled || quip_voice.state.pack_installed_on_disk(s.models_dir, pack.id)
+                let is_dl = s.downloading_pack == pack.id
+
+                v.row_at("pack_row", i, ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+                    v.col("pk_info_$i", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
+                        v.row("pk_head_$i", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                            v.text("pk_t_$i", pack.title, body_st)
+                            if is_active {
+                                draw_status_pill(mut v, "pk_act_$i", "Ativo", true, false)
+                            }
+                        }
+                        v.text("pk_l_$i", "${pack.languages}   ${pack.size_label}", sub_st)
+                        v.text("pk_w_$i", pack.accuracy_label, muted_st)
+                    }
+                    if is_active {
+                        v.text("pk_inuse_$i", "Em uso", muted_st)
+                    } else if is_dl {
+                        v.text("pk_dl_$i", "Baixando…", style_accent_text(mut v))
+                    } else if is_installed {
+                        v.button_styled("pk_use_$i", "Usar pacote", chip_st, Msg.SelectModelPack { pack_id: pack.id })
+                    } else {
+                        v.button_styled("pk_get_$i", "Baixar", btn_tonal, Msg.DownloadModelPack { pack_id: pack.id, url: pack.remote_url })
+                    }
+                }
+                i += 1u64
+            }
+        }
+    }
+}

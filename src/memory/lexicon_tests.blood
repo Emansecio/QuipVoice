@@ -1,0 +1,79 @@
+namespace quip_voice.memory
+
+test "parse_user_input handles terms and aliases" {
+    let p1 = parse_user_input("  Supabase  ")
+    assert p1.is_some()
+    match move p1 {
+        .Some(v) => {
+            assert v.term == "Supabase"
+            assert v.alias == ""
+        }
+        .None => assert false,
+    }
+
+    let p2 = parse_user_input("eman seque = Emansec")
+    match move p2 {
+        .Some(v) => {
+            assert v.alias == "eman seque"
+            assert v.term == "Emansec"
+        }
+        .None => assert false,
+    }
+
+    let p3 = parse_user_input("clode -> Claude")
+    match move p3 {
+        .Some(v) => {
+            assert v.alias == "clode"
+            assert v.term == "Claude"
+        }
+        .None => assert false,
+    }
+}
+
+test "automatic correction diff catches ASR mishearings and rejects semantic rewrites" {
+    let fixes = extract_automatic_corrections(
+        "abre o projeto super base amanha",
+        "abre o projeto Supabase amanha",
+        "",
+    )
+    assert fixes.len() == 1u64
+    assert fixes[0u64].wrong_phrase == "super base"
+    assert fixes[0u64].right_phrase == "Supabase"
+
+    // Semantic mind-change ("amanha -> quinta") must be rejected by phonetic similarity guard.
+    let rejected = extract_automatic_corrections(
+        "vamos fazer isso amanha cedo",
+        "vamos fazer isso quinta cedo",
+        "",
+    )
+    assert rejected.is_empty()
+}
+
+test "memory records correction, biases TinyASR payload, and fixes future spelling" {
+    let snap = LexiconSnapshot {}
+    let n = record_automatic_corrections(
+        mut snap,
+        "testando o clode hoje no mac",
+        "testando o Claude hoje no mac",
+        "",
+        1000i64,
+    )
+    assert n == 1u64
+    assert snap.auto_corrections.len() == 1u64
+
+    let payload = build_context_payload(snap.clone(), true, "editando codigo", "dev.zed.Zed")
+    assert payload.title.contains("Claude")
+    assert payload.description.contains("editando codigo")
+
+    // Apply preferred spelling on future dictation.
+    let fixed = apply_preferred_spelling("o clode ficou bem rapido", snap.clone(), "hoje no mac")
+    assert fixed == "o Claude ficou bem rapido"
+}
+
+test "compound split rescue heals split brand terms" {
+    let snap = LexiconSnapshot {}
+    let ok = upsert_saved(mut snap, "FastAPI", "", 2000i64)
+    assert ok
+    let fixed = apply_preferred_spelling("subi o servidor fast api agora", snap, "")
+    assert fixed == "subi o servidor FastAPI agora"
+}

@@ -1,0 +1,89 @@
+namespace quip_voice.ui
+
+priv fn format_duration_sec(dur_ms: i64) -> str {
+    let tenths = if dur_ms < 100i64 { 1i64 } else { dur_ms / 100i64 }
+    let secs = tenths / 10i64
+    let frac = tenths % 10i64
+    "${secs},${frac} s"
+}
+
+pub fn draw_history_page(s: AppState, mut v: ui.View<Msg>) {
+    let title_st = style_title(mut v)
+    let body_st = style_body(mut v)
+    let sub_st = style_secondary(mut v)
+    let muted_st = style_muted(mut v)
+    let mono_st = style_mono_muted(mut v)
+    let card_st = style_surface_card(mut v)
+    let chip_st = style_btn_chip(mut v)
+    let danger_st = style_btn_danger(mut v)
+    let field_st = style_input_field(mut v)
+
+    let q_lower = quip_voice.memory.to_lower(s.history_query.trim())
+
+    v.col("hist_root", ui.Box { w: .Fill, h: .Fill, gap: 16.0, pad: ui.Insets { left: 28.0, top: 32.0, right: 28.0, bottom: 20.0, specified: true } }) { mut v =>
+        // Page header
+        v.row("hist_hdr", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
+            v.col("hist_hl", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+                v.text("hist_title", "Histórico", title_st)
+                let total = s.history.entries.len()
+                v.text("hist_sub", "$total transcrições salvas localmente para copiar ou corrigir.", sub_st)
+            }
+            if !s.history.entries.is_empty() {
+                v.button_styled("btn_clear_hist", "Limpar tudo", danger_st, Msg.ClearHistory)
+            }
+        }
+
+        // Search input
+        v.field(
+            "hist_search",
+            "Buscar no histórico",
+            s.history_query,
+            ui.FieldSpec { w: .Fill, h: .Fixed { pt: 34.0 }, style: field_st },
+            { move next => Msg.HistorySearchChanged { query: move next } },
+        )
+
+        // Scrollable list or honest empty state
+        if s.history.entries.is_empty() {
+            v.col("hist_empty", ui.Box { w: .Fill, h: .Fill, gap: 8.0, align: .Center, justify: .Center }) { mut v =>
+                v.icon_styled("he_ic", "waveform", ui.Size { w: 28.0, h: 28.0 }, ui.IconSpec { weight: 1u8, pt_size: 24.0 }, muted_st)
+                v.text("he_t", "Nenhuma transcrição ainda", style_body_medium(mut v))
+                v.text("he_s", "Segure Option esquerdo em qualquer app para ditar com streaming local.", sub_st)
+            }
+        } else {
+            v.scroll("hist_scroll", ui.Box { w: .Fill, h: .Fill, gap: 10.0 }) { mut v =>
+                let shown: u64 = 0u64
+                let i: u64 = 0u64
+                while i < s.history.entries.len() {
+                    let item = s.history.entries[i].clone()
+                    let matches = q_lower.is_empty()
+                        || quip_voice.memory.to_lower(item.text).contains(q_lower)
+                        || quip_voice.memory.to_lower(item.target_app).contains(q_lower)
+                    if matches {
+                        shown += 1u64
+                        v.col_at("hist_item", item.id, ui.Box { w: .Fill, h: .Hug, gap: 10.0, style: card_st }) { mut v =>
+                            v.text_box("hi_txt_${item.id}", item.text, .Fill, .Hug, body_st)
+                            v.row("hi_bot_${item.id}", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+                                let mode_lbl = if item.delivered_paste { "Colado" } else { "Cmd+V" }
+                                let dur_lbl = format_duration_sec(item.duration_ms)
+                                let app_part = if item.target_app.is_empty() { "" } else { "   ${item.target_app}" }
+                                v.text("hi_meta_${item.id}", "${item.language}   $dur_lbl   $mode_lbl$app_part", mono_st)
+
+                                v.row("hi_acts_${item.id}", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                                    v.button_styled("hi_cp_${item.id}", "Copiar", chip_st, Msg.CopyHistory { text: item.text.clone() })
+                                    v.button_styled("hi_fix_${item.id}", "Ensinar correção", chip_st, Msg.TeachFromHistory { text: item.text.clone() })
+                                    v.button_styled("hi_del_${item.id}", "Excluir", danger_st, Msg.DeleteHistory { id: item.id })
+                                }
+                            }
+                        }
+                    }
+                    i += 1u64
+                }
+                if shown == 0u64 {
+                    v.col("hist_no_match", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.xy(0.0, 24.0), align: .Center }) { mut v =>
+                        v.text("hnm_t", "Nenhum resultado para a busca atual.", sub_st)
+                    }
+                }
+            }
+        }
+    }
+}

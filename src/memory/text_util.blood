@@ -1,0 +1,430 @@
+namespace quip_voice.memory
+
+pub struct WordSpan {
+    pub text: str
+    pub start: u64
+    pub end: u64
+}
+
+pub fn is_ascii_upper(cp: u32) -> bool {
+    cp >= 65u32 && cp <= 90u32
+}
+
+pub fn is_ascii_lower(cp: u32) -> bool {
+    cp >= 97u32 && cp <= 122u32
+}
+
+pub fn is_ascii_digit(cp: u32) -> bool {
+    cp >= 48u32 && cp <= 57u32
+}
+
+pub fn is_latin_upper(cp: u32) -> bool {
+    if is_ascii_upper(cp) { return true }
+    // Latin-1 Supplement uppercase letters (À..Ö, Ø..Þ)
+    (cp >= 0x00C0u32 && cp <= 0x00D6u32) || (cp >= 0x00D8u32 && cp <= 0x00DEu32)
+}
+
+pub fn is_latin_lower(cp: u32) -> bool {
+    if is_ascii_lower(cp) { return true }
+    (cp >= 0x00DFu32 && cp <= 0x00F6u32) || (cp >= 0x00F8u32 && cp <= 0x00FFu32)
+}
+
+pub fn is_letter(cp: u32) -> bool {
+    is_latin_upper(cp) || is_latin_lower(cp) || (cp >= 0x0100u32 && cp <= 0x024Fu32)
+}
+
+pub fn is_letter_or_digit(cp: u32) -> bool {
+    is_letter(cp) || is_ascii_digit(cp)
+}
+
+pub fn is_word_inner_punct(cp: u32) -> bool {
+    cp == 39u32 || cp == 45u32 || cp == 0x2019u32
+}
+
+pub fn is_whitespace_cp(cp: u32) -> bool {
+    cp == 32u32 || cp == 9u32 || cp == 10u32 || cp == 13u32 || cp == 0x00A0u32
+}
+
+pub fn to_lower_cp(cp: u32) -> u32 {
+    if is_ascii_upper(cp) { return cp + 32u32 }
+    if (cp >= 0x00C0u32 && cp <= 0x00D6u32) || (cp >= 0x00D8u32 && cp <= 0x00DEu32) {
+        return cp + 32u32
+    }
+    cp
+}
+
+pub fn to_upper_cp(cp: u32) -> u32 {
+    if is_ascii_lower(cp) { return cp - 32u32 }
+    if (cp >= 0x00E0u32 && cp <= 0x00F6u32) || (cp >= 0x00F8u32 && cp <= 0x00FEu32) {
+        return cp - 32u32
+    }
+    cp
+}
+
+pub fn push_cp(mut b: std.bytes.Bytes, cp: u32) {
+    if cp < 0x80u32 {
+        b.push_byte(cp.to_u8())
+    } else if cp < 0x800u32 {
+        b.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
+        b.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp < 0x10000u32 {
+        b.push_byte((0xE0u32 | (cp >> 12u32)).to_u8())
+        b.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        b.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else {
+        b.push_byte((0xF0u32 | (cp >> 18u32)).to_u8())
+        b.push_byte((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
+        b.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        b.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+}
+
+pub fn to_lower(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    for cp in s.chars() {
+        push_cp(mut b, to_lower_cp(cp))
+    }
+    try { b.to_str()? } catch { std.Malformed { .. } => s.clone() }
+}
+
+pub fn eq_ignore_case(a: str, b: str) -> bool {
+    to_lower(a) == to_lower(b)
+}
+
+pub fn fold_accent_cp(cp: u32) -> u32 {
+    let lo = to_lower_cp(cp)
+    if lo == 0x00E0u32 || lo == 0x00E1u32 || lo == 0x00E2u32 || lo == 0x00E3u32 || lo == 0x00E4u32 || lo == 0x00E5u32 { return 97u32 } // a
+    if lo == 0x00E8u32 || lo == 0x00E9u32 || lo == 0x00EAu32 || lo == 0x00EBu32 { return 101u32 } // e
+    if lo == 0x00ECu32 || lo == 0x00EDu32 || lo == 0x00EEu32 || lo == 0x00EFu32 { return 105u32 } // i
+    if lo == 0x00F2u32 || lo == 0x00F3u32 || lo == 0x00F4u32 || lo == 0x00F5u32 || lo == 0x00F6u32 { return 111u32 } // o
+    if lo == 0x00F9u32 || lo == 0x00FAu32 || lo == 0x00FBu32 || lo == 0x00FCu32 { return 117u32 } // u
+    if lo == 0x00E7u32 { return 99u32 } // c
+    if lo == 0x00F1u32 { return 110u32 } // n
+    if lo == 0x00FDu32 || lo == 0x00FFu32 { return 121u32 } // y
+    lo
+}
+
+/// Folds accents, lowercases, and strips spaces/punctuation for comparison.
+pub fn fold_for_comparison(raw: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(raw.len())
+    for cp in raw.chars() {
+        let f = fold_accent_cp(cp)
+        if is_ascii_lower(f) || is_ascii_digit(f) {
+            b.push_byte(f.to_u8())
+        }
+    }
+    try { b.to_str()? } catch { std.Malformed { .. } => "" }
+}
+
+pub fn normalize_spaces(raw: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(raw.len())
+    let in_space = true
+    for cp in raw.chars() {
+        if is_whitespace_cp(cp) {
+            if !in_space {
+                b.push_byte(32u8)
+                in_space = true
+            }
+        } else {
+            push_cp(mut b, cp)
+            in_space = false
+        }
+    }
+    let out = try { b.to_str()? } catch { std.Malformed { .. } => "" }
+    out.trim()
+}
+
+pub fn has_any_upper(s: str) -> bool {
+    for cp in s.chars() {
+        if is_latin_upper(cp) { return true }
+    }
+    false
+}
+
+pub fn has_internal_upper(s: str) -> bool {
+    let first = true
+    for cp in s.chars() {
+        if first {
+            first = false
+        } else if is_latin_upper(cp) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn first_cp(s: str) -> Option<u32> {
+    for cp in s.chars() {
+        return .Some(cp)
+    }
+    .None
+}
+
+pub fn capitalize_first(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    let done = false
+    for cp in s.chars() {
+        if !done && is_letter(cp) {
+            push_cp(mut b, to_upper_cp(cp))
+            done = true
+        } else {
+            push_cp(mut b, cp)
+        }
+    }
+    try { b.to_str()? } catch { std.Malformed { .. } => s.clone() }
+}
+
+pub fn lowercase_first_letter(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    let done = false
+    for cp in s.chars() {
+        if !done && is_letter(cp) {
+            push_cp(mut b, to_lower_cp(cp))
+            done = true
+        } else {
+            push_cp(mut b, cp)
+        }
+    }
+    try { b.to_str()? } catch { std.Malformed { .. } => s.clone() }
+}
+
+pub fn char_count(s: str) -> u64 {
+    let n: u64 = 0u64
+    for _cp in s.chars() {
+        n += 1u64
+    }
+    n
+}
+
+pub fn letter_count(s: str) -> u64 {
+    let n: u64 = 0u64
+    for cp in s.chars() {
+        if is_letter(cp) { n += 1u64 }
+    }
+    n
+}
+
+pub fn take_chars(s: str, max_chars: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    let n: u64 = 0u64
+    for cp in s.chars() {
+        if n >= max_chars { break }
+        push_cp(mut b, cp)
+        n += 1u64
+    }
+    try { b.to_str()? } catch { std.Malformed { .. } => s.clone() }
+}
+
+pub fn take_last_chars(s: str, max_chars: u64) -> str {
+    let total = char_count(s)
+    if total <= max_chars { return s.clone() }
+    let skip = total - max_chars
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0u64
+    for cp in s.chars() {
+        if i >= skip {
+            push_cp(mut b, cp)
+        }
+        i += 1u64
+    }
+    try { b.to_str()? } catch { std.Malformed { .. } => s.clone() }
+}
+
+/// Extracts word spans with UTF-8 byte offsets, trimming leading/trailing apostrophes and hyphens.
+pub fn extract_word_spans(text: str) -> Vec<WordSpan> {
+    let out: Vec<WordSpan> = []
+    let len = text.len()
+    let pos: u64 = 0u64
+    let in_word = false
+    let word_start: u64 = 0u64
+    let last_alnum_end: u64 = 0u64
+
+    while pos < len {
+        let dec = std.text.decode_char(text, pos)
+        let cp = dec.c
+        let next_pos = pos + dec.len
+        if !in_word {
+            if is_letter_or_digit(cp) {
+                in_word = true
+                word_start = pos
+                last_alnum_end = next_pos
+            }
+        } else {
+            if is_letter_or_digit(cp) {
+                last_alnum_end = next_pos
+            } else if is_word_inner_punct(cp) {
+                // Keep inner punctuation only if followed by alnum (trimmed via last_alnum_end).
+            } else {
+                if last_alnum_end > word_start {
+                    let slice = text[word_start..last_alnum_end]
+                    out.push(WordSpan { text: slice.clone(), start: word_start, end: last_alnum_end })
+                }
+                in_word = false
+            }
+        }
+        pos = next_pos
+    }
+    if in_word && last_alnum_end > word_start {
+        let slice = text[word_start..last_alnum_end]
+        out.push(WordSpan { text: slice.clone(), start: word_start, end: last_alnum_end })
+    }
+    move out
+}
+
+pub fn extract_tokens(text: str) -> Vec<str> {
+    let spans = extract_word_spans(text)
+    let out: Vec<str> = Vec.with_capacity(spans.len())
+    for sp in move spans {
+        out.push(move sp.text)
+    }
+    move out
+}
+
+/// PT-BR + EN phonetic key matching HexDroid's PersonalLexiconLogic.phoneticKey.
+pub fn phonetic_key(folded: str) -> str {
+    if folded.is_empty() { return "" }
+    let s = folded
+        .replace("ph", "f")
+        .replace("qu", "k")
+        .replace("ck", "k")
+        .replace("ch", "x")
+        .replace("sh", "x")
+        .replace("lh", "l")
+        .replace("nh", "n")
+        .replace("au", "o")
+        .replace("ou", "o")
+        .replace("ai", "e")
+        .replace("ei", "e")
+        .replace("th", "t")
+        .replace("y", "i")
+        .replace("w", "v")
+        .replace("z", "s")
+        .replace("j", "g")
+        .replace("c", "k")
+        .replace("h", "")
+    if s.len() >= 5u64 && s.ends_with("e") {
+        let cut = s.len() - 1u64
+        s = s[0u64..cut].clone()
+    }
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    let prev: u8 = 0u8
+    let i: u64 = 0u64
+    while i < s.len() {
+        let ch = s.byte(i)
+        if ch != prev {
+            b.push_byte(ch)
+            prev = ch
+        }
+        i += 1u64
+    }
+    try { b.to_str()? } catch { std.Malformed { .. } => s }
+}
+
+pub fn levenshtein_ascii(a: str, b: str) -> u64 {
+    if a == b { return 0u64 }
+    let la = a.len()
+    let lb = b.len()
+    if la == 0u64 { return lb }
+    if lb == 0u64 { return la }
+
+    let prev: Vec<u64> = Vec.with_capacity(lb + 1u64)
+    let cur: Vec<u64> = Vec.with_capacity(lb + 1u64)
+    let j: u64 = 0u64
+    while j <= lb {
+        prev.push(j)
+        cur.push(0u64)
+        j += 1u64
+    }
+
+    let i: u64 = 1u64
+    while i <= la {
+        cur[0u64] = i
+        let ca = a.byte(i - 1u64)
+        let k: u64 = 1u64
+        while k <= lb {
+            let cost: u64 = if ca == b.byte(k - 1u64) { 0u64 } else { 1u64 }
+            let del = prev[k] + 1u64
+            let ins = cur[k - 1u64] + 1u64
+            let sub = prev[k - 1u64] + cost
+            let m = if del < ins { del } else { ins }
+            if sub < m { m = sub }
+            cur[k] = m
+            k += 1u64
+        }
+        let c: u64 = 0u64
+        while c <= lb {
+            prev[c] = cur[c]
+            c += 1u64
+        }
+        i += 1u64
+    }
+    prev[lb]
+}
+
+pub fn phonetic_similarity(a: str, b: str) -> f64 {
+    let fa = fold_for_comparison(a)
+    let fb = fold_for_comparison(b)
+    if fa.is_empty() || fb.is_empty() { return 0.0 }
+    if fa == fb { return 1.0 }
+
+    let max_f = if fa.len() > fb.len() { fa.len() } else { fb.len() }
+    let raw_sim = 1.0 - (levenshtein_ascii(fa, fb).to_f64() / max_f.to_f64())
+
+    let pa = phonetic_key(fa)
+    let pb = phonetic_key(fb)
+    let phon_sim = if !pa.is_empty() && !pb.is_empty() {
+        let max_p = if pa.len() > pb.len() { pa.len() } else { pb.len() }
+        1.0 - (levenshtein_ascii(pa, pb).to_f64() / max_p.to_f64())
+    } else {
+        raw_sim
+    }
+    if phon_sim > raw_sim { phon_sim } else { raw_sim }
+}
+
+/// High-frequency PT + EN stopwords skipped by passive learning and context hints.
+pub fn is_stopword(word_lower: str) -> bool {
+    match word_lower {
+        "que" | "com" | "por" | "não" | "nao" | "sim" | "mas" | "uma" | "uns" | "umas"
+        | "dos" | "das" | "nos" | "nas" | "aos" | "seu" | "sua" | "seus" | "suas"
+        | "meu" | "minha" | "meus" | "minhas" | "ele" | "ela" | "eles" | "elas"
+        | "nós" | "voce" | "para" | "como" | "mais" | "muito" | "muita" | "muitos"
+        | "muitas" | "você" | "voces" | "vocês" | "isso" | "isto" | "esse" | "essa"
+        | "esses" | "essas" | "este" | "esta" | "estes" | "estas" | "aqui" | "agora"
+        | "também" | "tambem" | "depois" | "antes" | "quando" | "porque" | "porquê"
+        | "então" | "entao" | "sobre" | "estou" | "está" | "estao" | "estão" | "estava"
+        | "estavam" | "tenho" | "temos" | "tinha" | "pode" | "podem" | "posso" | "podia"
+        | "fazer" | "fazendo" | "feito" | "coisa" | "coisas" | "gente" | "tudo" | "nada"
+        | "hoje" | "ontem" | "amanhã" | "amanha" | "obrigado" | "obrigada" | "beleza"
+        | "valeu" | "certo" | "certeza" | "verdade" | "sempre" | "nunca" | "ainda"
+        | "melhor" | "pior" | "maior" | "menor" | "outro" | "outra" | "outros" | "outras"
+        | "mesmo" | "mesma" | "mesmos" | "mesmas" | "todos" | "todas" | "cada" | "qual"
+        | "quais" | "onde" | "quem" | "assim" | "entre" | "pelo" | "pela" | "pelos" | "pelas"
+        | "nessa" | "nesse" | "nesta" | "neste" | "dessa" | "desse" | "desta" | "deste"
+        | "numa" | "numas" | "fala" | "falar" | "falando" | "disse" | "dizer" | "olha"
+        | "olhar" | "acho" | "achar" | "parece" | "sabe" | "saber" | "quero" | "queria"
+        | "preciso" | "precisa" | "vamos" | "foram" | "seria" | "fiquei" | "ficou" | "ficar"
+        | "deixa" | "deixar" | "colocar" | "mandar" | "mandei" | "passar" | "passei"
+        | "chegar" | "chegou" | "voltar" | "voltou" | "tempo" | "hora" | "horas" | "dias"
+        | "semana" | "parte" | "lado" | "caso" | "jeito" | "forma" | "tipo" | "pois"
+        | "entendi" | "tranquilo" | "perfeito" | "legal" | "show" | "cara" | "pessoal"
+        | "galera" | "tarde" | "noite" | "manha" | "manhã" | "favor" | "manda" | "mande"
+        | "qualquer" | "algum" | "alguma" | "alguns" | "algumas" | "nenhum" | "nenhuma"
+        | "pouco" | "pouca" | "quase" | "tanto" | "tanta" | "logo" | "apenas" | "somente"
+        | "durante" | "através" | "atraves" | "contra" | "desde" | "enquanto" | "embora"
+        | "porém" | "porem" | "contudo" | "todavia" | "portanto" | "senão" | "senao"
+        | "menos" | "demais"
+        | "the" | "and" | "for" | "are" | "but" | "not" | "you" | "all" | "can" | "had"
+        | "her" | "was" | "one" | "our" | "out" | "has" | "his" | "how" | "with" | "that"
+        | "this" | "from" | "have" | "they" | "them" | "their" | "there" | "these" | "those"
+        | "would" | "could" | "should" | "about" | "which" | "where" | "when" | "what"
+        | "your" | "yours" | "will" | "been" | "were" | "some" | "into" | "more" | "very"
+        | "also" | "then" | "than" | "only" | "even" | "still" | "well" | "good" | "right"
+        | "know" | "think" | "want" | "need" | "make" | "made" | "going" | "really"
+        | "actually" | "something" | "anything" | "everything" | "nothing" | "just" | "like"
+        | "here" | "over" | "under" | "after" | "before" | "because" | "while" | "through"
+        | "between" | "being" | "doing" | "done" | "does" | "didn" | "dont" | "cant" | "wont"
+        | "please" | "thanks" | "thank" | "hello" | "okay" | "sure" | "great" | "nice"
+        | "yeah" | "time" | "today" | "tomorrow" => true,
+        _ => false,
+    }
+}

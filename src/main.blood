@@ -1,0 +1,188 @@
+namespace quip_voice
+
+priv fn resolve_assets_dir() -> str needs { std.sys.Fs } {
+    if (std.sys.Fs.exists("assets/models/en-es-it-pt.tzf.gz") ?? false) {
+        return "assets/models"
+    }
+    if (std.sys.Fs.exists("../Resources/models/en-es-it-pt.tzf.gz") ?? false) {
+        return "../Resources/models"
+    }
+    "assets/models"
+}
+
+priv fn parse_cli_preview() -> (quip_voice.ui.Tab, bool, bool) needs { std.sys.Env } {
+    let args = std.os.args()
+    let tab = quip_voice.ui.Tab.Settings
+    let preview_overlay = false
+    let headless_render = false
+    let i: u64 = 0u64
+    while i < args.len() {
+        if args[i] == "--tab" && i + 1u64 < args.len() {
+            let v = args[i + 1u64]
+            if v == "models" { tab = .Models }
+            else if v == "history" { tab = .History }
+            else if v == "memory" { tab = .Memory }
+            else if v == "overlay" { preview_overlay = true }
+            else { tab = .Settings }
+        } else if args[i] == "--headless-render" {
+            headless_render = true
+        }
+        i += 1u64
+    }
+    (tab, preview_overlay, headless_render)
+}
+
+priv fn draw_main_window(s: quip_voice.ui.AppState, mut v: ui.View<quip_voice.ui.Msg>) needs { std.sys.Fs } {
+    let canvas_st = quip_voice.ui.style_canvas(mut v)
+    let sep_st = v.style(ui.Style { bg: .Some(quip_voice.ui.border_subtle()) })
+
+    v.stack("root_stack", ui.Box { w: .Fill, h: .Fill, style: canvas_st }) { mut v =>
+        v.row("main_shell", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            quip_voice.ui.draw_sidebar(s, mut v)
+            v.rect("sb_sep", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: sep_st })
+            v.col("content_pane", ui.Box { w: .Fill, h: .Fill, style: canvas_st }) { mut v =>
+                match s.active_tab {
+                    .Settings => quip_voice.ui.draw_settings_page(s, mut v)
+                    .Models => quip_voice.ui.draw_models_page(s, mut v)
+                    .History => quip_voice.ui.draw_history_page(s, mut v)
+                    .Memory => quip_voice.ui.draw_memory_page(s, mut v)
+                }
+            }
+        }
+
+        // Subtle floating toast feedback at bottom-right when present
+        if !s.toast_text.is_empty() {
+            let toast_bg = if s.toast_is_error {
+                quip_voice.ui.bg_surface_3()
+            } else {
+                quip_voice.ui.bg_surface_2()
+            }
+            let toast_border = if s.toast_is_error {
+                quip_voice.ui.status_err()
+            } else {
+                quip_voice.ui.border_hover()
+            }
+            let toast_st = v.style(ui.Style {
+                bg: .Some(toast_bg),
+                border_w: 1.0,
+                border: .Some(toast_border),
+                corners: .Capsule,
+                pad: ui.Insets.xy(14.0, 8.0),
+                shadow_blur: 14.0,
+                shadow_dy: 4.0,
+                shadow_alpha: 0.35,
+                overlay: true,
+                blocks_input: false,
+            })
+            let txt_st = v.style(ui.Style {
+                color: .Some(if s.toast_is_error { quip_voice.ui.status_err() } else { quip_voice.ui.text_display() }),
+                font: quip_voice.ui.font_xs_medium(),
+            })
+            v.col("toast_layer", ui.Box { w: .Fill, h: .Fill, align: .End, justify: .End, pad: ui.Insets.all(20.0) }) { mut v =>
+                v.row("toast_pill", ui.Box { w: .Hug, h: .Hug, style: toast_st }) { mut v =>
+                    v.text("toast_lbl", s.toast_text, txt_st)
+                }
+            }
+        }
+    }
+}
+
+priv fn declare_shell(s: quip_voice.ui.AppState, mut sh: ui.app.Shell<quip_voice.ui.WinId, quip_voice.ui.Msg>) {
+    let close_pol = if s.headless_render { ui.app.ClosePolicy.Close } else { ui.app.ClosePolicy.Hide }
+    // Only keep Main window allocated while visible: closing Main releases its ~27 MB IOSurface + ~20 MB Metal atlases in standby!
+    if !s.preview_only && s.main_visible {
+        sh.window_with(
+            quip_voice.ui.WinId.Main,
+            "Quip",
+            ui.app.WindowSpec {
+                kind: .Standard {
+                    initial_size: ui.app.Size { w: 920.0, h: 620.0 },
+                    min: .Some(ui.app.Size { w: 760.0, h: 500.0 }),
+                    toolbar: .Unified { sidebar_w: 212.0 },
+                    close: close_pol,
+                    visible: true,
+                },
+                theme: ui.tokens.Theme.Dark,
+            },
+        )
+        if !s.headless_render {
+            sh.on_close(quip_voice.ui.Msg.HideMainWindow)
+        }
+    }
+
+    // Always keep the transparent OverlayHud pre-created (hidden when idle = 0 wakeups,
+    // instant <5ms reveal when Left Option is pressed, zero black corners via OverlayHud).
+    if !s.headless_render || s.preview_only {
+        sh.window_with(
+            quip_voice.ui.WinId.Overlay,
+            "Quip",
+            ui.app.WindowSpec {
+                kind: .OverlayHud {
+                    size: ui.app.Size { w: 118.0, h: 30.0 },
+                    origin: .Some(ui.app.Point { x: s.overlay_x, y: s.overlay_y }),
+                    ignores_mouse: true,
+                    level: ui.WindowLevel.Status,
+                    close: close_pol,
+                    visible: s.overlay_visible,
+                },
+                theme: ui.tokens.Theme.Dark,
+            },
+        )
+    }
+
+    if s.wake_fd >= 0i32 && !s.headless_render {
+        sh.fd(s.wake_fd, quip_voice.ui.Msg.BridgeWake)
+    }
+
+    // Zero wakeups when idle: 120 Hz (8ms) liquid waveform animation ONLY while actively recording or finalizing!
+    if (s.phase == .Recording || s.phase == .Finalizing) && !s.preview_only && !s.headless_render {
+        sh.every("wave", std.time.millis(8i64), quip_voice.ui.Msg.WaveTick)
+    }
+
+    // Lightweight permission refresh only while Settings screen is open and missing a permission.
+    if s.main_visible && s.active_tab == .Settings && !s.preview_only && !s.headless_render
+        && (!s.perms.mic || !s.perms.accessibility || !s.perms.input_monitoring)
+    {
+        sh.every("perms", std.time.millis(2000i64), quip_voice.ui.Msg.RefreshPermissions)
+    }
+
+    sh.on_quit(quip_voice.ui.Msg.QuitApp)
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost, quip_voice.platform.BridgeSys } {
+        let (initial_tab, preview_overlay, headless_render) = parse_cli_preview()
+        let assets = resolve_assets_dir()
+        let state = quip_voice.ui.init_app_state(assets, initial_tab, preview_overlay, headless_render)
+
+        let runner = ui.app.Runner.open<quip_voice.ui.WinId, quip_voice.ui.Msg>()
+        defer runner.close()
+        if headless_render {
+            runner.set_quit_policy(ui.app.QuitPolicy.LastWindowClosed)
+        } else {
+            runner.set_quit_policy(ui.app.QuitPolicy.Explicit)
+        }
+
+        while !state.should_quit {
+            let keep_going = runner.next(
+                mut state,
+                { s, mut sh => declare_shell(s, mut sh) },
+                { win, s, mut v =>
+                    match win {
+                        .Main => draw_main_window(s, mut v)
+                        .Overlay => quip_voice.ui.draw_overlay_pill(s, mut v)
+                    }
+                },
+                { mut s, move msg, mut cmds =>
+                    quip_voice.ui.update_state(mut s, move msg, mut cmds)
+                },
+            )
+            if !keep_going { break }
+        }
+
+        if !state.preview_only && !state.headless_render {
+            quip_voice.platform.shutdown_bridge()
+        }
+        0u8
+    }
+}

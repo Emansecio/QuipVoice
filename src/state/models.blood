@@ -1,0 +1,48 @@
+namespace quip_voice.state
+
+pub struct ModelPackInfo {
+    pub id: str
+    pub title: str
+    pub languages: str
+    pub size_label: str
+    pub accuracy_label: str
+    pub bundled: bool
+    pub remote_url: str
+}
+
+pub fn model_catalog() -> Vec<ModelPackInfo> {
+    let items: Vec<ModelPackInfo> = []
+    items.push(ModelPackInfo {
+        id: "en-es-it-pt",
+        title: "TinyASR Romance e Inglês (INT4)",
+        languages: "PT-BR, EN, ES, IT",
+        size_label: "31 MB",
+        accuracy_label: "6,5% WER PT, 7,8% WER EN",
+        bundled: true,
+        remote_url: "https://huggingface.co/TelegramMessenger/TinyASR/resolve/main/models/en-es-it-pt.tzf.gz",
+    })
+    items.push(ModelPackInfo {
+        id: "fr-de",
+        title: "TinyASR Francês e Alemão (INT4)",
+        languages: "FR, DE",
+        size_label: "31 MB",
+        accuracy_label: "8,8% WER FR, 7,7% WER DE",
+        bundled: false,
+        remote_url: "https://huggingface.co/TelegramMessenger/TinyASR/resolve/main/models/fr-de.tzf.gz",
+    })
+    items.push(ModelPackInfo {
+        id: "en-ru-uk",
+        title: "TinyASR Eslavo e Inglês (INT4)",
+        languages: "EN, RU, UK",
+        size_label: "32 MB",
+        accuracy_label: "7,8% WER EN, 5,1% WER RU",
+        bundled: false,
+        remote_url: "https://huggingface.co/TelegramMessenger/TinyASR/resolve/main/models/en-ru-uk.tzf.gz",
+    })
+    move items
+}
+
+pub fn pack_installed_on_disk(models_root: str, pack_id: str) -> bool needs { std.sys.Fs } {
+    let path = std.path.join(models_root, "${pack_id}.tzf")
+    std.sys.Fs.exists(path) ?? false
+}

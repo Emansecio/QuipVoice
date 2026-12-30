@@ -1,0 +1,29 @@
+Package {
+    name: "quip_voice"
+    entry: "quip_voice.main"
+    src: "src"
+    deps: [
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+        Dep { name: "ui.tokens", source: .Blood }
+    ]
+    ffi: .Some { value: Ffi {
+        symbols: ["quip_bridge_*"]
+        macos: Link {
+            c_sources: ["src/platform/quip_bridge.m"]
+            include_dirs: ["src/platform", "vendor/tinyasr/include"]
+            c_flags: ["-fobjc-arc", "-O2", "-Wno-deprecated-declarations"]
+            lib_dirs: ["vendor/tinyasr/lib"]
+            libs: ["tinyasr", "z"]
+            frameworks: [
+                "AVFoundation",
+                "AudioToolbox",
+                "CoreAudio",
+                "ApplicationServices",
+                "Carbon",
+                "Cocoa",
+                "QuartzCore",
+            ]
+        }
+    } }
+}

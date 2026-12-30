@@ -1,0 +1,129 @@
+namespace quip_voice.ui
+
+pub fn draw_memory_page(s: AppState, mut v: ui.View<Msg>) {
+    let title_st = style_title(mut v)
+    let sec_st = style_section_title(mut v)
+    let body_st = style_body_medium(mut v)
+    let sub_st = style_secondary(mut v)
+    let muted_st = style_muted(mut v)
+    let mono_st = style_mono_muted(mut v)
+    let accent_st = style_accent_text(mut v)
+    let card_st = style_surface_card(mut v)
+    let btn_primary = style_btn_primary(mut v)
+    let chip_st = style_btn_chip(mut v)
+    let danger_st = style_btn_danger(mut v)
+    let field_st = style_input_field(mut v)
+
+    v.scroll("mem_scroll", ui.Box { w: .Fill, h: .Fill, gap: 16.0, pad: ui.Insets { left: 28.0, top: 32.0, right: 28.0, bottom: 28.0, specified: true } }) { mut v =>
+        // Page header
+        v.col("mem_hdr", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+            v.text("mem_title", "Memória", title_st)
+            v.text_box("mem_sub", "Correções feitas no campo logo após ditar entram aqui automaticamente e guiam a busca BPE do TinyASR em tempo real.", .Fill, .Hug, sub_st)
+        }
+
+        // Single composer bar to teach term or correction rule (`errado = Certo`)
+        v.col("mem_add_card", ui.Box { w: .Fill, h: .Hug, gap: 10.0, style: card_st }) { mut v =>
+            v.text("mem_add_t", "Adicionar termo ou regra de correção", sec_st)
+            v.row("mem_add_row", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
+                v.field(
+                    "mem_input",
+                    "Ex.: Supabase ou clode = Claude",
+                    s.memory_input,
+                    ui.FieldSpec { w: .Fill, h: .Fixed { pt: 34.0 }, style: field_st },
+                    { move next => Msg.MemoryInputChanged { text: move next } },
+                )
+                v.button_styled("btn_mem_save", "Salvar regra", btn_primary, Msg.SubmitMemoryInput)
+            }
+            v.text("mem_add_hint", "Digite apenas o termo (ex.: FastAPI) ou a substituição falada (ex.: super base = Supabase).", muted_st)
+        }
+
+        // Section 1: Auto-learned corrections from post-dictation field edits
+        if !s.lexicon.auto_corrections.is_empty() {
+            v.col("mem_auto_card", ui.Box { w: .Fill, h: .Hug, gap: 12.0, style: card_st }) { mut v =>
+                v.row("ma_hdr", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
+                    v.text("ma_t", "Correções aprendidas automaticamente", sec_st)
+                    v.text("ma_cnt", "${s.lexicon.auto_corrections.len()} ativas", accent_st)
+                }
+                let i: u64 = 0u64
+                while i < s.lexicon.auto_corrections.len() {
+                    if i > 0u64 { draw_divider(mut v, "ma_div_$i") }
+                    let rule = s.lexicon.auto_corrections[i].clone()
+                    v.row_at("ma_row", rule.id, ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+                        v.col("ma_l_${rule.id}", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                            v.text("ma_pair_${rule.id}", "${rule.wrong_phrase}  ->  ${rule.right_phrase}", body_st)
+                            let ctx_note = if rule.requires_context && rule.hits < 2u64 {
+                                "Aplica por contexto   ${rule.hits}x"
+                            } else {
+                                "Ativa no streaming   ${rule.hits}x"
+                            }
+                            v.text("ma_meta_${rule.id}", ctx_note, mono_st)
+                        }
+                        v.row("ma_r_${rule.id}", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                            v.button_styled("ma_prom_${rule.id}", "Fixar", chip_st, Msg.PromoteAutoRule { id: rule.id })
+                            v.button_styled("ma_ign_${rule.id}", "Ignorar", danger_st, Msg.DismissAutoRule { id: rule.id })
+                        }
+                    }
+                    i += 1u64
+                }
+            }
+        }
+
+        // Section 2: Saved vocabulary and explicit alias rules
+        v.col("mem_saved_card", ui.Box { w: .Fill, h: .Hug, gap: 12.0, style: card_st }) { mut v =>
+            v.row("ms_hdr", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
+                v.text("ms_t", "Vocabulário e regras salvas", sec_st)
+                v.text("ms_cnt", "${s.lexicon.saved.len()} itens", muted_st)
+            }
+            if s.lexicon.saved.is_empty() {
+                v.text("ms_empty", "Nenhuma regra fixa ainda. Adicione nomes próprios, siglas ou correções acima.", sub_st)
+            } else {
+                let i: u64 = 0u64
+                while i < s.lexicon.saved.len() {
+                    if i > 0u64 { draw_divider(mut v, "ms_div_$i") }
+                    let entry = s.lexicon.saved[i].clone()
+                    v.row_at("ms_row", entry.id, ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+                        v.col("ms_l_${entry.id}", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                            let headline = if entry.alias.is_empty() {
+                                entry.term.clone()
+                            } else {
+                                "${entry.alias}  ->  ${entry.term}"
+                            }
+                            v.text("ms_lbl_${entry.id}", headline, body_st)
+                            let kind_lbl = if entry.alias.is_empty() { "Reforço BPE e grafia preferida" } else { "Correção de pronúncia e reforço BPE" }
+                            v.text("ms_sub_${entry.id}", kind_lbl, muted_st)
+                        }
+                        v.button_styled("ms_rm_${entry.id}", "Remover", danger_st, Msg.RemoveSavedVocab { id: entry.id })
+                    }
+                    i += 1u64
+                }
+            }
+        }
+
+        // Section 3: Passively learned frequent terms
+        if !s.lexicon.learned.is_empty() {
+            v.col("mem_learned_card", ui.Box { w: .Fill, h: .Hug, gap: 10.0, style: card_st }) { mut v =>
+                v.row("ml_hdr", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
+                    v.text("ml_t", "Termos frequentes observados", sec_st)
+                    v.text("ml_cnt", "${s.lexicon.learned.len()} termos", muted_st)
+                }
+                let max_show = if s.lexicon.learned.len() < 16u64 { s.lexicon.learned.len() } else { 16u64 }
+                let i: u64 = 0u64
+                while i < max_show {
+                    if i > 0u64 { draw_divider(mut v, "ml_div_$i") }
+                    let stat = s.lexicon.learned[i].clone()
+                    v.row_at("ml_row", i, ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+                        v.row("ml_l_$i", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                            v.text("ml_w_$i", stat.display_form, body_st)
+                            v.text("ml_c_$i", "${stat.count}x", mono_st)
+                        }
+                        v.row("ml_r_$i", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                            v.button_styled("ml_p_$i", "Fixar", chip_st, Msg.PromoteLearnedWord { key: stat.normalized_key.clone() })
+                            v.button_styled("ml_d_$i", "Ignorar", danger_st, Msg.DismissLearnedWord { key: stat.normalized_key.clone() })
+                        }
+                    }
+                    i += 1u64
+                }
+            }
+        }
+    }
+}

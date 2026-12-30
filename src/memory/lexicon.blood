@@ -1,0 +1,1261 @@
+namespace quip_voice.memory
+
+pub const MAX_SAVED_ENTRIES: u64 = 160u64
+pub const MAX_LEARNED_STATS: u64 = 160u64
+pub const MAX_AUTO_CORRECTIONS: u64 = 80u64
+pub const MAX_TITLE_ENTRIES: u64 = 24u64
+pub const MAX_CAPTION_ENTRIES: u64 = 24u64
+pub const MAX_DESC_ENTRIES: u64 = 12u64
+pub const AUTO_LEARN_MIN_COUNT: u64 = 2u64
+
+@derive(std.Json)
+pub struct SavedVocabEntry {
+    pub id: u64 = 0u64
+    pub term: str = ""
+    pub alias: str = ""
+    pub added_at_ms: i64 = 0i64
+}
+
+@derive(std.Json)
+pub struct LearnedWordStat {
+    pub normalized_key: str = ""
+    pub display_form: str = ""
+    pub count: u64 = 1u64
+    pub last_used_ms: i64 = 0i64
+}
+
+@derive(std.Json)
+pub struct AutoCorrectionRule {
+    pub id: u64 = 0u64
+    pub wrong_phrase: str = ""
+    pub right_phrase: str = ""
+    pub context_hints: Vec<str> = []
+    pub hits: u64 = 1u64
+    pub phonetic_score: f64 = 1.0
+    pub requires_context: bool = false
+    pub last_used_ms: i64 = 0i64
+}
+
+@derive(std.Json)
+pub struct AppTermBucket {
+    pub bundle: str = ""
+    pub terms: Vec<str> = []
+}
+
+@derive(std.Json)
+pub struct LexiconSnapshot {
+    pub next_id: u64 = 1u64
+    pub saved: Vec<SavedVocabEntry> = []
+    pub learned: Vec<LearnedWordStat> = []
+    pub auto_corrections: Vec<AutoCorrectionRule> = []
+    pub app_buckets: Vec<AppTermBucket> = []
+    pub ignored_keys: Vec<str> = []
+}
+
+pub struct VocabContextPayload {
+    pub title: str = ""
+    pub caption: str = ""
+    pub description: str = ""
+}
+
+pub struct ParsedEntryInput {
+    pub term: str
+    pub alias: str
+}
+
+pub struct DetectedCorrection {
+    pub wrong_phrase: str
+    pub right_phrase: str
+    pub context_hints: Vec<str>
+    pub phonetic_score: f64
+    pub requires_context: bool
+}
+
+priv struct TokenHunk {
+    wrong_tokens: Vec<str>
+    right_tokens: Vec<str>
+    wrong_start: u64
+    right_start: u64
+}
+
+priv struct RewriteRule {
+    pattern_tokens: Vec<str>
+    pattern_len: u64
+    replacement: str
+    preserve_sentence_case: bool
+    requires_context: bool
+    context_hints_folded: Vec<str>
+}
+
+pub fn parse_user_input(raw: str) -> Option<ParsedEntryInput> {
+    let cleaned = normalize_spaces(raw)
+    if char_count(cleaned) < 2u64 { return .None }
+
+    let sep = if cleaned.contains("=>") {
+        "=>"
+    } else if cleaned.contains("->") {
+        "->"
+    } else if cleaned.contains("=") {
+        "="
+    } else {
+        ""
+    }
+
+    if !sep.is_empty() {
+        let idx = try { cleaned.find(sep)? } catch { std.NotFound { .. } => return .None }
+        let left = normalize_spaces(cleaned[0u64..idx].clone())
+        let right_start = idx + sep.len()
+        let right = normalize_spaces(cleaned[right_start..cleaned.len()].clone())
+        if char_count(left) < 2u64 || char_count(right) < 2u64 { return .None }
+        if eq_ignore_case(left, right) {
+            return .Some(ParsedEntryInput { term: take_chars(right, 48u64), alias: "" })
+        }
+        return .Some(ParsedEntryInput { term: take_chars(right, 48u64), alias: take_chars(left, 48u64) })
+    }
+
+    .Some(ParsedEntryInput { term: take_chars(cleaned, 48u64), alias: "" })
+}
+
+priv fn contains_str(list: Vec<str>, needle: str) -> bool {
+    for item in list {
+        if item == needle { return true }
+    }
+    false
+}
+
+priv fn contains_ci(list: Vec<str>, needle: str) -> bool {
+    let n = to_lower(needle)
+    for item in list {
+        if to_lower(item) == n { return true }
+    }
+    false
+}
+
+priv fn is_learnable_token(word: str) -> bool {
+    let cc = char_count(word)
+    if cc == 0u64 || cc > 32u64 { return false }
+    if letter_count(word) < 2u64 { return false }
+    let all_upper = cc >= 2u64 && cc <= 6u64
+    if all_upper {
+        for cp in word.chars() {
+            if is_letter(cp) && !is_latin_upper(cp) {
+                all_upper = false
+                break
+            }
+        }
+    }
+    if cc < 4u64 && !all_upper { return false }
+    let lower = to_lower(word)
+    !is_stopword(lower)
+}
+
+priv fn is_rare_or_proper(word: str) -> bool {
+    if char_count(word) >= 7u64 { return true }
+    if has_internal_upper(word) { return true }
+    match first_cp(word) {
+        .Some(cp) => is_latin_upper(cp),
+        .None => false,
+    }
+}
+
+priv fn is_context_hint_token(word: str) -> bool {
+    let cc = char_count(word)
+    if cc < 3u64 || cc > 28u64 { return false }
+    if is_stopword(to_lower(word)) { return false }
+    letter_count(word) >= 2u64
+}
+
+pub fn upsert_saved(mut snap: LexiconSnapshot, term: str, alias: str, now_ms: i64) -> bool {
+    let clean_term = normalize_spaces(term)
+    if char_count(clean_term) < 2u64 { return false }
+    let raw_alias = normalize_spaces(alias)
+    let clean_alias = if char_count(raw_alias) >= 2u64 && !eq_ignore_case(raw_alias, clean_term) {
+        raw_alias
+    } else {
+        ""
+    }
+    let norm_term = to_lower(clean_term)
+    let norm_alias = to_lower(clean_alias)
+
+    let id = snap.next_id
+    snap.next_id += 1u64
+
+    let next_saved: Vec<SavedVocabEntry> = []
+    next_saved.push(SavedVocabEntry {
+        id,
+        term: clean_term.clone(),
+        alias: clean_alias.clone(),
+        added_at_ms: now_ms,
+    })
+    for existing in snap.saved {
+        if next_saved.len() >= MAX_SAVED_ENTRIES { break }
+        let same = eq_ignore_case(existing.term, clean_term) && to_lower(existing.alias) == norm_alias
+        if !same {
+            next_saved.push(existing.clone())
+        }
+    }
+    snap.saved = move next_saved
+
+    // Remove promoted term from learned list.
+    let next_learned: Vec<LearnedWordStat> = []
+    for stat in snap.learned {
+        if stat.normalized_key != norm_term {
+            next_learned.push(stat.clone())
+        }
+    }
+    snap.learned = move next_learned
+
+    // Remove matching auto-correction if covered by explicit saved alias.
+    if !clean_alias.is_empty() {
+        let next_auto: Vec<AutoCorrectionRule> = []
+        for rule in snap.auto_corrections {
+            let covered = eq_ignore_case(rule.wrong_phrase, clean_alias) && eq_ignore_case(rule.right_phrase, clean_term)
+            if !covered {
+                next_auto.push(rule.clone())
+            }
+        }
+        snap.auto_corrections = move next_auto
+    }
+
+    // Clear ignored markers if user explicitly added it.
+    let fix_key = "fix:$norm_alias"
+    let next_ignored: Vec<str> = []
+    for k in snap.ignored_keys {
+        if k != norm_term && (clean_alias.is_empty() || k != fix_key) {
+            next_ignored.push(k.clone())
+        }
+    }
+    snap.ignored_keys = move next_ignored
+    true
+}
+
+pub fn remove_saved(mut snap: LexiconSnapshot, entry_id: u64) -> bool {
+    let next: Vec<SavedVocabEntry> = []
+    let removed = false
+    for e in snap.saved {
+        if e.id == entry_id {
+            removed = true
+        } else {
+            next.push(e.clone())
+        }
+    }
+    if removed { snap.saved = move next }
+    removed
+}
+
+pub fn promote_learned(mut snap: LexiconSnapshot, normalized_key: str, now_ms: i64) -> bool {
+    let target = to_lower(normalized_key)
+    let found = ""
+    for stat in snap.learned {
+        if stat.normalized_key == target {
+            found = stat.display_form.clone()
+            break
+        }
+    }
+    if found.is_empty() { return false }
+    upsert_saved(mut snap, found, "", now_ms)
+}
+
+pub fn dismiss_learned(mut snap: LexiconSnapshot, normalized_key: str) -> bool {
+    let target = to_lower(normalized_key)
+    let next: Vec<LearnedWordStat> = []
+    let removed = false
+    for stat in snap.learned {
+        if stat.normalized_key == target {
+            removed = true
+        } else {
+            next.push(stat.clone())
+        }
+    }
+    if removed {
+        snap.learned = move next
+        if !contains_str(snap.ignored_keys, target) {
+            snap.ignored_keys.push(move target)
+        }
+    }
+    removed
+}
+
+pub fn promote_auto_correction(mut snap: LexiconSnapshot, rule_id: u64, now_ms: i64) -> bool {
+    let wrong = ""
+    let right = ""
+    let next_auto: Vec<AutoCorrectionRule> = []
+    let found = false
+    for rule in snap.auto_corrections {
+        if rule.id == rule_id {
+            wrong = rule.wrong_phrase.clone()
+            right = rule.right_phrase.clone()
+            found = true
+        } else {
+            next_auto.push(rule.clone())
+        }
+    }
+    if !found { return false }
+    snap.auto_corrections = move next_auto
+    let alias = if eq_ignore_case(wrong, right) { "" } else { wrong }
+    upsert_saved(mut snap, right, alias, now_ms)
+}
+
+pub fn dismiss_auto_correction(mut snap: LexiconSnapshot, rule_id: u64) -> bool {
+    let wrong = ""
+    let next_auto: Vec<AutoCorrectionRule> = []
+    let found = false
+    for rule in snap.auto_corrections {
+        if rule.id == rule_id {
+            wrong = rule.wrong_phrase.clone()
+            found = true
+        } else {
+            next_auto.push(rule.clone())
+        }
+    }
+    if !found { return false }
+    snap.auto_corrections = move next_auto
+    let ignore_key = "fix:${to_lower(wrong)}"
+    if !contains_str(snap.ignored_keys, ignore_key) {
+        snap.ignored_keys.push(move ignore_key)
+    }
+    true
+}
+
+priv fn join_slice_tokens(tokens: Vec<str>, start: u64, end: u64) -> str {
+    let b = std.bytes.Bytes.new()
+    let i = start
+    while i < end && i < tokens.len() {
+        if i > start { b.push_byte(32u8) }
+        b.push_str(tokens[i])
+        i += 1u64
+    }
+    try { b.to_str()? } catch { std.Malformed { .. } => "" }
+}
+
+priv fn slice_tokens(tokens: Vec<str>, start: u64, end: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let i = start
+    while i < end && i < tokens.len() {
+        out.push(tokens[i].clone())
+        i += 1u64
+    }
+    move out
+}
+
+priv fn extract_localized_hunks(
+    move orig_mid: Vec<str>,
+    move edit_mid: Vec<str>,
+    orig_offset: u64,
+    edit_offset: u64,
+) -> (Vec<TokenHunk>, u64) {
+    let n = orig_mid.len()
+    let m = edit_mid.len()
+    if n > 28u64 || m > 28u64 { return ([], 0u64) }
+
+    if n == 1u64 && m == 1u64 {
+        let one: Vec<TokenHunk> = []
+        one.push(TokenHunk {
+            wrong_tokens: move orig_mid,
+            right_tokens: move edit_mid,
+            wrong_start: orig_offset,
+            right_start: edit_offset,
+        })
+        return (move one, 0u64)
+    }
+
+    // Flat (n+1) x (m+1) LCS DP table.
+    let stride = m + 1u64
+    let total = (n + 1u64) * stride
+    let dp: Vec<u64> = Vec.with_capacity(total)
+    let z: u64 = 0u64
+    while z < total {
+        dp.push(0u64)
+        z += 1u64
+    }
+
+    let i = n
+    while i > 0u64 {
+        i -= 1u64
+        let j = m
+        while j > 0u64 {
+            j -= 1u64
+            let idx = i * stride + j
+            if orig_mid[i] == edit_mid[j] {
+                dp[idx] = dp[(i + 1u64) * stride + (j + 1u64)] + 1u64
+            } else {
+                let down = dp[(i + 1u64) * stride + j]
+                let right = dp[i * stride + (j + 1u64)]
+                dp[idx] = if down > right { down } else { right }
+            }
+        }
+    }
+
+    let anchor_i: Vec<u64> = []
+    let anchor_j: Vec<u64> = []
+    let ci: u64 = 0u64
+    let cj: u64 = 0u64
+    while ci < n && cj < m {
+        if orig_mid[ci] == edit_mid[cj] {
+            anchor_i.push(ci)
+            anchor_j.push(cj)
+            ci += 1u64
+            cj += 1u64
+        } else if dp[(ci + 1u64) * stride + cj] >= dp[ci * stride + (cj + 1u64)] {
+            ci += 1u64
+        } else {
+            cj += 1u64
+        }
+    }
+
+    if anchor_i.is_empty() {
+        if n <= 3u64 && m <= 3u64 {
+            let one: Vec<TokenHunk> = []
+            one.push(TokenHunk {
+                wrong_tokens: move orig_mid,
+                right_tokens: move edit_mid,
+                wrong_start: orig_offset,
+                right_start: edit_offset,
+            })
+            return (move one, 0u64)
+        }
+        return ([], 0u64)
+    }
+
+    let hunks: Vec<TokenHunk> = []
+    let prev_i: u64 = 0u64
+    let prev_j: u64 = 0u64
+    let a: u64 = 0u64
+    while a < anchor_i.len() {
+        let ai = anchor_i[a]
+        let aj = anchor_j[a]
+        if ai > prev_i && aj > prev_j {
+            hunks.push(TokenHunk {
+                wrong_tokens: slice_tokens(orig_mid, prev_i, ai),
+                right_tokens: slice_tokens(edit_mid, prev_j, aj),
+                wrong_start: orig_offset + prev_i,
+                right_start: edit_offset + prev_j,
+            })
+        }
+        prev_i = ai + 1u64
+        prev_j = aj + 1u64
+        a += 1u64
+    }
+    if n > prev_i && m > prev_j {
+        hunks.push(TokenHunk {
+            wrong_tokens: slice_tokens(orig_mid, prev_i, n),
+            right_tokens: slice_tokens(edit_mid, prev_j, m),
+            wrong_start: orig_offset + prev_i,
+            right_start: edit_offset + prev_j,
+        })
+    }
+    (move hunks, anchor_i.len())
+}
+
+priv fn collect_context_hints(
+    all_tokens: Vec<str>,
+    hunk_start: u64,
+    hunk_end: u64,
+    prefix_words: Vec<str>,
+) -> Vec<str> {
+    let hints: Vec<str> = []
+    let left_start = if hunk_start >= 3u64 { hunk_start - 3u64 } else { 0u64 }
+    let idx = hunk_start
+    while idx > left_start {
+        idx -= 1u64
+        let w = all_tokens[idx]
+        if is_context_hint_token(w) {
+            let lw = to_lower(w)
+            if !contains_str(hints, lw) { hints.push(move lw) }
+        }
+    }
+    let r = hunk_end
+    let r_end = if hunk_end + 3u64 < all_tokens.len() { hunk_end + 3u64 } else { all_tokens.len() }
+    while r < r_end {
+        let w = all_tokens[r]
+        if is_context_hint_token(w) {
+            let lw = to_lower(w)
+            if !contains_str(hints, lw) { hints.push(move lw) }
+        }
+        r += 1u64
+    }
+    if hints.len() < 2u64 && hunk_start <= 2u64 && !prefix_words.is_empty() {
+        let pstart = if prefix_words.len() >= 4u64 { prefix_words.len() - 4u64 } else { 0u64 }
+        let p = prefix_words.len()
+        while p > pstart {
+            p -= 1u64
+            let w = prefix_words[p]
+            if is_context_hint_token(w) {
+                let lw = to_lower(w)
+                if !contains_str(hints, lw) { hints.push(move lw) }
+            }
+        }
+    }
+    if hints.len() > 4u64 {
+        let trimmed: Vec<str> = []
+        let k: u64 = 0u64
+        while k < 4u64 {
+            trimmed.push(hints[k].clone())
+            k += 1u64
+        }
+        return move trimmed
+    }
+    move hints
+}
+
+/// Automatically detects localized ASR error corrections when the user edits a dictated message.
+pub fn extract_automatic_corrections(
+    dictated_text: str,
+    edited_text: str,
+    field_prefix_before: str,
+) -> Vec<DetectedCorrection> {
+    let orig = dictated_text.trim()
+    let edited = edited_text.trim()
+    if orig.is_empty() || edited.is_empty() || orig == edited { return [] }
+
+    let orig_tokens = extract_tokens(orig)
+    let edit_tokens = extract_tokens(edited)
+    if orig_tokens.is_empty() || edit_tokens.is_empty() { return [] }
+
+    let min_len = if orig_tokens.len() < edit_tokens.len() { orig_tokens.len() } else { edit_tokens.len() }
+    let prefix_len: u64 = 0u64
+    while prefix_len < min_len && orig_tokens[prefix_len] == edit_tokens[prefix_len] {
+        prefix_len += 1u64
+    }
+
+    let suffix_len: u64 = 0u64
+    while suffix_len < (min_len - prefix_len)
+        && orig_tokens[orig_tokens.len() - 1u64 - suffix_len] == edit_tokens[edit_tokens.len() - 1u64 - suffix_len]
+    {
+        suffix_len += 1u64
+    }
+
+    let orig_mid = slice_tokens(orig_tokens, prefix_len, orig_tokens.len() - suffix_len)
+    let edit_mid = slice_tokens(edit_tokens, prefix_len, edit_tokens.len() - suffix_len)
+    if orig_mid.is_empty() || edit_mid.is_empty() { return [] }
+
+    let orig_mid_len = orig_mid.len()
+    let edit_mid_len = edit_mid.len()
+    let (hunks, mid_anchors) = extract_localized_hunks(move orig_mid, move edit_mid, prefix_len, prefix_len)
+    if hunks.is_empty() { return [] }
+
+    let unchanged = prefix_len + suffix_len + mid_anchors
+    let max_total = if orig_tokens.len() > edit_tokens.len() { orig_tokens.len() } else { edit_tokens.len() }
+    if max_total >= 4u64 && (unchanged.to_f64() / max_total.to_f64()) < 0.45 {
+        if orig_mid_len > 3u64 || edit_mid_len > 3u64 { return [] }
+    }
+
+    let prefix_words = extract_tokens(field_prefix_before)
+    let detected: Vec<DetectedCorrection> = []
+
+    for hunk in move hunks {
+        if hunk.wrong_tokens.is_empty() || hunk.right_tokens.is_empty() { continue }
+        if hunk.wrong_tokens.len() > 3u64 || hunk.right_tokens.len() > 3u64 { continue }
+
+        let wrong_phrase = join_slice_tokens(hunk.wrong_tokens, 0u64, hunk.wrong_tokens.len())
+        let right_phrase = join_slice_tokens(hunk.right_tokens, 0u64, hunk.right_tokens.len())
+        let wl = char_count(wrong_phrase)
+        let rl = char_count(right_phrase)
+        if wl < 2u64 || wl > 40u64 || rl < 2u64 || rl > 40u64 { continue }
+        if wrong_phrase == right_phrase { continue }
+
+        // Ignore trivial sentence-start capitalization-only tweaks on ordinary single words.
+        if hunk.wrong_start == 0u64
+            && hunk.wrong_tokens.len() == 1u64
+            && hunk.right_tokens.len() == 1u64
+            && eq_ignore_case(wrong_phrase, right_phrase)
+            && !has_internal_upper(right_phrase)
+        {
+            continue
+        }
+
+        let sim = phonetic_similarity(wrong_phrase, right_phrase)
+        let is_fold_same = fold_for_comparison(wrong_phrase) == fold_for_comparison(right_phrase)
+        if !is_fold_same && sim < 0.52 { continue }
+
+        let hints = collect_context_hints(
+            edit_tokens,
+            hunk.right_start,
+            hunk.right_start + hunk.right_tokens.len(),
+            prefix_words,
+        )
+
+        let wrong_single_stop = hunk.wrong_tokens.len() == 1u64 && is_stopword(to_lower(wrong_phrase))
+        if wrong_single_stop && hints.is_empty() && !is_fold_same { continue }
+
+        let high_conf = is_fold_same || (sim >= 0.72 && !wrong_single_stop)
+        detected.push(DetectedCorrection {
+            wrong_phrase: move wrong_phrase,
+            right_phrase: move right_phrase,
+            context_hints: move hints,
+            phonetic_score: if is_fold_same { 1.0 } else { sim },
+            requires_context: !high_conf,
+        })
+    }
+
+    move detected
+}
+
+pub fn record_automatic_corrections(
+    mut snap: LexiconSnapshot,
+    dictated_text: str,
+    edited_text: str,
+    field_prefix_before: str,
+    now_ms: i64,
+) -> u64 {
+    let detected = extract_automatic_corrections(dictated_text, edited_text, field_prefix_before)
+    if detected.is_empty() { return 0u64 }
+
+    let count_recorded: u64 = 0u64
+    for fix in move detected {
+        let ignore_key = "fix:${to_lower(fix.wrong_phrase)}"
+        if contains_str(snap.ignored_keys, ignore_key) { continue }
+
+        let already_saved = false
+        for s in snap.saved {
+            if s.term == fix.right_phrase
+                && (eq_ignore_case(s.alias, fix.wrong_phrase) || eq_ignore_case(s.term, fix.wrong_phrase))
+            {
+                already_saved = true
+                break
+            }
+        }
+        if already_saved { continue }
+
+        let found_idx: Option<u64> = .None
+        let idx: u64 = 0u64
+        while idx < snap.auto_corrections.len() {
+            if eq_ignore_case(snap.auto_corrections[idx].wrong_phrase, fix.wrong_phrase) {
+                found_idx = .Some(idx)
+                break
+            }
+            idx += 1u64
+        }
+
+        match found_idx {
+            .Some(i) => {
+                let prev = snap.auto_corrections[i].clone()
+                if eq_ignore_case(prev.right_phrase, fix.right_phrase) {
+                    let next_hits = if prev.hits < 999u64 { prev.hits + 1u64 } else { 999u64 }
+                    let merged = prev.context_hints.clone()
+                    for h in fix.context_hints {
+                        if merged.len() < 6u64 && !contains_str(merged, h) {
+                            merged.push(h.clone())
+                        }
+                    }
+                    let best_score = if prev.phonetic_score > fix.phonetic_score { prev.phonetic_score } else { fix.phonetic_score }
+                    let updated = AutoCorrectionRule {
+                        id: prev.id,
+                        wrong_phrase: prev.wrong_phrase,
+                        right_phrase: fix.right_phrase.clone(),
+                        context_hints: move merged,
+                        hits: next_hits,
+                        phonetic_score: best_score,
+                        requires_context: prev.requires_context && next_hits < 2u64,
+                        last_used_ms: now_ms,
+                    }
+                    try { let _ = std.Vec.replace(mut snap.auto_corrections, i, move updated)? } catch { std.NotFound { .. } => () }
+                } else {
+                    let id = snap.next_id
+                    snap.next_id += 1u64
+                    let updated = AutoCorrectionRule {
+                        id,
+                        wrong_phrase: fix.wrong_phrase.clone(),
+                        right_phrase: fix.right_phrase.clone(),
+                        context_hints: fix.context_hints.clone(),
+                        hits: 1u64,
+                        phonetic_score: fix.phonetic_score,
+                        requires_context: fix.requires_context,
+                        last_used_ms: now_ms,
+                    }
+                    try { let _ = std.Vec.replace(mut snap.auto_corrections, i, move updated)? } catch { std.NotFound { .. } => () }
+                }
+            }
+            .None => {
+                let id = snap.next_id
+                snap.next_id += 1u64
+                let next_auto: Vec<AutoCorrectionRule> = []
+                next_auto.push(AutoCorrectionRule {
+                    id,
+                    wrong_phrase: fix.wrong_phrase.clone(),
+                    right_phrase: fix.right_phrase.clone(),
+                    context_hints: fix.context_hints.clone(),
+                    hits: 1u64,
+                    phonetic_score: fix.phonetic_score,
+                    requires_context: fix.requires_context,
+                    last_used_ms: now_ms,
+                })
+                for existing in snap.auto_corrections {
+                    if next_auto.len() >= MAX_AUTO_CORRECTIONS { break }
+                    next_auto.push(existing.clone())
+                }
+                snap.auto_corrections = move next_auto
+            }
+        }
+
+        // Immediately boost right_phrase in learned stats so TinyASR BPE biasing picks it up!
+        let right_tokens = extract_tokens(fix.right_phrase)
+        if right_tokens.len() == 1u64 && is_learnable_token(right_tokens[0u64]) {
+            let word = right_tokens[0u64].clone()
+            let key = to_lower(word)
+            let is_saved = false
+            for s in snap.saved {
+                if eq_ignore_case(s.term, word) { is_saved = true; break }
+            }
+            if !is_saved && !contains_str(snap.ignored_keys, key) {
+                let prev_count: u64 = 0u64
+                let rest: Vec<LearnedWordStat> = []
+                for st in snap.learned {
+                    if st.normalized_key == key {
+                        prev_count = st.count
+                    } else if rest.len() + 1u64 < MAX_LEARNED_STATS {
+                        rest.push(st.clone())
+                    }
+                }
+                let next_count = if prev_count + 1u64 > AUTO_LEARN_MIN_COUNT { prev_count + 1u64 } else { AUTO_LEARN_MIN_COUNT }
+                let merged_learned: Vec<LearnedWordStat> = []
+                merged_learned.push(LearnedWordStat {
+                    normalized_key: move key,
+                    display_form: move word,
+                    count: next_count,
+                    last_used_ms: now_ms,
+                })
+                for st in move rest { merged_learned.push(move st) }
+                snap.learned = move merged_learned
+            }
+        }
+        count_recorded += 1u64
+    }
+    count_recorded
+}
+
+pub fn learn_from_transcript(
+    mut snap: LexiconSnapshot,
+    transcript: str,
+    target_bundle: str,
+    now_ms: i64,
+) {
+    if transcript.trim().is_empty() { return }
+    let spans = extract_word_spans(transcript)
+    let app_terms: Vec<str> = []
+    let is_sentence_start = true
+    let prev_end: u64 = 0u64
+
+    for sp in move spans {
+        if sp.start > prev_end {
+            let gap = transcript[prev_end..sp.start]
+            if gap.contains(".") || gap.contains("!") || gap.contains("?") || gap.contains("\n") {
+                is_sentence_start = true
+            }
+        }
+        prev_end = sp.end
+        let at_start = is_sentence_start
+        is_sentence_start = false
+
+        if !is_learnable_token(sp.text) { continue }
+        let key = to_lower(sp.text)
+        if contains_str(snap.ignored_keys, key) { continue }
+
+        if !target_bundle.is_empty() && is_rare_or_proper(sp.text) && !contains_ci(app_terms, sp.text) {
+            if app_terms.len() < 8u64 { app_terms.push(sp.text.clone()) }
+        }
+
+        let in_saved = false
+        for s in snap.saved {
+            if eq_ignore_case(s.term, sp.text) { in_saved = true; break }
+        }
+        if in_saved { continue }
+
+        let found_idx: Option<u64> = .None
+        let idx: u64 = 0u64
+        while idx < snap.learned.len() {
+            if snap.learned[idx].normalized_key == key {
+                found_idx = .Some(idx)
+                break
+            }
+            idx += 1u64
+        }
+
+        let prefer_display = if has_internal_upper(sp.text) {
+            sp.text.clone()
+        } else if !at_start && has_any_upper(sp.text) {
+            sp.text.clone()
+        } else if at_start {
+            to_lower(sp.text)
+        } else {
+            sp.text.clone()
+        }
+
+        match found_idx {
+            .Some(i) => {
+                let prev = snap.learned[i].clone()
+                let disp = if has_internal_upper(sp.text) {
+                    sp.text.clone()
+                } else if has_internal_upper(prev.display_form) {
+                    prev.display_form
+                } else if !at_start && has_any_upper(sp.text) {
+                    sp.text.clone()
+                } else {
+                    prev.display_form
+                }
+                let updated = LearnedWordStat {
+                    normalized_key: prev.normalized_key,
+                    display_form: move disp,
+                    count: if prev.count < 9999u64 { prev.count + 1u64 } else { 9999u64 },
+                    last_used_ms: now_ms,
+                }
+                try { let _ = std.Vec.replace(mut snap.learned, i, move updated)? } catch { std.NotFound { .. } => () }
+            }
+            .None => {
+                if snap.learned.len() < MAX_LEARNED_STATS {
+                    snap.learned.push(LearnedWordStat {
+                        normalized_key: move key,
+                        display_form: move prefer_display,
+                        count: 1u64,
+                        last_used_ms: now_ms,
+                    })
+                }
+            }
+        }
+    }
+
+    if !target_bundle.is_empty() && !app_terms.is_empty() {
+        let next_buckets: Vec<AppTermBucket> = []
+        let merged_terms = app_terms
+        for b in snap.app_buckets {
+            if b.bundle == target_bundle {
+                for t in b.terms {
+                    if merged_terms.len() < 8u64 && !contains_ci(merged_terms, t) {
+                        merged_terms.push(t.clone())
+                    }
+                }
+            }
+        }
+        next_buckets.push(AppTermBucket { bundle: target_bundle.clone(), terms: move merged_terms })
+        for b in snap.app_buckets {
+            if b.bundle != target_bundle && next_buckets.len() < 8u64 {
+                next_buckets.push(b.clone())
+            }
+        }
+        snap.app_buckets = move next_buckets
+    }
+}
+
+/// Builds the 3-tier biasing payload passed to `tinyasr_session_set_context`.
+pub fn build_context_payload(
+    snap: LexiconSnapshot,
+    include_auto: bool,
+    field_context: str,
+    target_bundle: str,
+) -> VocabContextPayload {
+    let title_terms: Vec<str> = []
+    for entry in snap.saved {
+        if title_terms.len() >= MAX_TITLE_ENTRIES { break }
+        let t = entry.term.trim()
+        if char_count(t) >= 2u64 && !contains_ci(title_terms, t) {
+            title_terms.push(t.clone())
+        }
+    }
+    if include_auto {
+        for rule in snap.auto_corrections {
+            if title_terms.len() >= MAX_TITLE_ENTRIES { break }
+            let r = rule.right_phrase.trim()
+            if char_count(r) >= 2u64 && !contains_ci(title_terms, r) {
+                title_terms.push(r.clone())
+            }
+        }
+    }
+    let title = std.text.join(title_terms, " | ")
+    let field_snip = take_last_chars(normalize_spaces(field_context), 240u64)
+
+    if !include_auto {
+        return VocabContextPayload { title, caption: "", description: field_snip }
+    }
+
+    let caption_terms: Vec<str> = []
+    if !target_bundle.is_empty() {
+        for b in snap.app_buckets {
+            if b.bundle == target_bundle {
+                for t in b.terms {
+                    if caption_terms.len() < MAX_CAPTION_ENTRIES && !contains_ci(caption_terms, t) {
+                        caption_terms.push(t.clone())
+                    }
+                }
+            }
+        }
+    }
+    for stat in snap.learned {
+        if caption_terms.len() >= MAX_CAPTION_ENTRIES { break }
+        if stat.count >= AUTO_LEARN_MIN_COUNT && !contains_ci(caption_terms, stat.display_form) {
+            caption_terms.push(stat.display_form.clone())
+        }
+    }
+    let caption = std.text.join(caption_terms, " ")
+
+    let rare_terms: Vec<str> = []
+    for stat in snap.learned {
+        if rare_terms.len() >= MAX_DESC_ENTRIES { break }
+        if stat.count == 1u64 && is_rare_or_proper(stat.display_form) {
+            rare_terms.push(stat.display_form.clone())
+        }
+    }
+    let rare_str = std.text.join(rare_terms, " ")
+    let desc = if !field_snip.is_empty() && !rare_str.is_empty() {
+        "$field_snip $rare_str"
+    } else if !field_snip.is_empty() {
+        field_snip
+    } else {
+        rare_str
+    }
+
+    VocabContextPayload { title, caption, description: desc }
+}
+
+priv fn apply_compound_split_rescue(text: str, snap: LexiconSnapshot) -> str {
+    let compound_keys: Vec<str> = []
+    let compound_vals: Vec<str> = []
+
+    for e in snap.saved {
+        let t = e.term.trim()
+        if !t.contains(" ") && char_count(t) >= 5u64 {
+            let fk = fold_for_comparison(t)
+            if !contains_str(compound_keys, fk) {
+                compound_keys.push(move fk)
+                compound_vals.push(t.clone())
+            }
+        }
+    }
+    for r in snap.auto_corrections {
+        let t = r.right_phrase.trim()
+        if !t.contains(" ") && char_count(t) >= 5u64 {
+            let fk = fold_for_comparison(t)
+            if !contains_str(compound_keys, fk) {
+                compound_keys.push(move fk)
+                compound_vals.push(t.clone())
+            }
+        }
+    }
+    for st in snap.learned {
+        let t = st.display_form.trim()
+        if st.count >= AUTO_LEARN_MIN_COUNT && !t.contains(" ") && char_count(t) >= 6u64 && is_rare_or_proper(t) {
+            let fk = fold_for_comparison(t)
+            if !contains_str(compound_keys, fk) {
+                compound_keys.push(move fk)
+                compound_vals.push(t.clone())
+            }
+        }
+    }
+
+    if compound_keys.is_empty() { return text.clone() }
+    let spans = extract_word_spans(text)
+    if spans.len() < 2u64 { return text.clone() }
+
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let cursor: u64 = 0u64
+    let i: u64 = 0u64
+    while i < spans.len() {
+        if i + 1u64 < spans.len() {
+            let s1 = spans[i].clone()
+            let s2 = spans[i + 1u64].clone()
+            let between = text[s1.end..s2.start]
+            if between == " " {
+                let joined = "${fold_for_comparison(s1.text)}${fold_for_comparison(s2.text)}"
+                let hit: Option<str> = .None
+                let k: u64 = 0u64
+                while k < compound_keys.len() {
+                    if compound_keys[k] == joined {
+                        hit = .Some(compound_vals[k].clone())
+                        break
+                    }
+                    k += 1u64
+                }
+                match move hit {
+                    .Some(repl) => {
+                        out.push_str(text[cursor..s1.start])
+                        let explicit_cased = has_any_upper(repl)
+                        let s1_starts_upper = match first_cp(s1.text) {
+                            .Some(cp) => is_latin_upper(cp),
+                            .None => false,
+                        }
+                        if !explicit_cased && s1_starts_upper {
+                            out.push_str(capitalize_first(repl))
+                        } else {
+                            out.push_str(repl)
+                        }
+                        cursor = s2.end
+                        i += 2u64
+                        continue
+                    }
+                    .None => ()
+                }
+            }
+        }
+        i += 1u64
+    }
+    if cursor == 0u64 { return text.clone() }
+    out.push_str(text[cursor..text.len()])
+    try { out.to_str()? } catch { std.Malformed { .. } => text.clone() }
+}
+
+priv fn build_rewrite_rules(snap: LexiconSnapshot) -> Vec<RewriteRule> {
+    let rules: Vec<RewriteRule> = []
+    let seen: Vec<str> = []
+
+    for e in snap.saved {
+        let term = e.term.trim()
+        if char_count(term) < 2u64 { continue }
+        let alias = e.alias.trim()
+        if !alias.is_empty() {
+            let ak = to_lower(alias)
+            if !contains_str(seen, ak) {
+                seen.push(move ak)
+                let toks = extract_tokens(to_lower(alias))
+                if !toks.is_empty() {
+                    rules.push(RewriteRule {
+                        pattern_len: toks.len(),
+                        pattern_tokens: move toks,
+                        replacement: term.clone(),
+                        preserve_sentence_case: !has_any_upper(term),
+                        requires_context: false,
+                        context_hints_folded: [],
+                    })
+                }
+            }
+        }
+        let tk = to_lower(term)
+        if !contains_str(seen, tk) {
+            seen.push(move tk)
+            let toks = extract_tokens(to_lower(term))
+            if !toks.is_empty() {
+                rules.push(RewriteRule {
+                    pattern_len: toks.len(),
+                    pattern_tokens: move toks,
+                    replacement: term.clone(),
+                    preserve_sentence_case: !has_any_upper(term),
+                    requires_context: false,
+                    context_hints_folded: [],
+                })
+            }
+        }
+    }
+
+    for r in snap.auto_corrections {
+        let wrong = r.wrong_phrase.trim()
+        let right = r.right_phrase.trim()
+        if char_count(wrong) < 2u64 || char_count(right) < 2u64 { continue }
+        let wk = to_lower(wrong)
+        if contains_str(seen, wk) { continue }
+        seen.push(move wk)
+        let toks = extract_tokens(to_lower(wrong))
+        if toks.is_empty() { continue }
+        let folded_hints: Vec<str> = []
+        for h in r.context_hints {
+            let fh = fold_for_comparison(h)
+            if !fh.is_empty() { folded_hints.push(move fh) }
+        }
+        rules.push(RewriteRule {
+            pattern_len: toks.len(),
+            pattern_tokens: move toks,
+            replacement: right.clone(),
+            preserve_sentence_case: !has_any_upper(right),
+            requires_context: r.requires_context && r.hits < 2u64,
+            context_hints_folded: move folded_hints,
+        })
+    }
+
+    // Sort longest token pattern first (simple insertion sort on small N <= 240).
+    let i: u64 = 1u64
+    while i < rules.len() {
+        let j = i
+        while j > 0u64 && rules[j].pattern_len > rules[j - 1u64].pattern_len {
+            let a = rules[j - 1u64].pattern_len
+            let _ = a
+            let tmp = RewriteRule {
+                pattern_tokens: rules[j].pattern_tokens.clone(),
+                pattern_len: rules[j].pattern_len,
+                replacement: rules[j].replacement.clone(),
+                preserve_sentence_case: rules[j].preserve_sentence_case,
+                requires_context: rules[j].requires_context,
+                context_hints_folded: rules[j].context_hints_folded.clone(),
+            }
+            let prev_r = RewriteRule {
+                pattern_tokens: rules[j - 1u64].pattern_tokens.clone(),
+                pattern_len: rules[j - 1u64].pattern_len,
+                replacement: rules[j - 1u64].replacement.clone(),
+                preserve_sentence_case: rules[j - 1u64].preserve_sentence_case,
+                requires_context: rules[j - 1u64].requires_context,
+                context_hints_folded: rules[j - 1u64].context_hints_folded.clone(),
+            }
+            try { let _ = std.Vec.replace(mut rules, j, move prev_r)? } catch { std.NotFound { .. } => () }
+            try { let _ = std.Vec.replace(mut rules, j - 1u64, move tmp)? } catch { std.NotFound { .. } => () }
+            j -= 1u64
+        }
+        i += 1u64
+    }
+    move rules
+}
+
+priv fn only_spaces(s: str) -> bool {
+    if s.is_empty() { return false }
+    for cp in s.chars() {
+        if !is_whitespace_cp(cp) { return false }
+    }
+    true
+}
+
+/// Applies compound-split rescue and word-boundary-safe preferred spelling / learned corrections.
+pub fn apply_preferred_spelling(text: str, snap: LexiconSnapshot, surrounding_context: str) -> str {
+    if text.trim().is_empty() { return text.clone() }
+    if snap.saved.is_empty() && snap.auto_corrections.is_empty() && snap.learned.is_empty() {
+        return text.clone()
+    }
+
+    let step1 = apply_compound_split_rescue(text, snap)
+    let rules = build_rewrite_rules(snap)
+    if rules.is_empty() { return move step1 }
+
+    // Build folded context bag for contextual rules.
+    let combined_ctx = if !surrounding_context.is_empty() {
+        "$surrounding_context $step1"
+    } else {
+        step1.clone()
+    }
+    let ctx_tokens = extract_tokens(combined_ctx)
+    let ctx_bag: Vec<str> = []
+    for ct in move ctx_tokens {
+        let f = fold_for_comparison(ct)
+        if f.len() >= 2u64 && !contains_str(ctx_bag, f) {
+            ctx_bag.push(move f)
+        }
+    }
+
+    let spans = extract_word_spans(step1)
+    if spans.is_empty() { return move step1 }
+
+    let lowered_spans: Vec<str> = Vec.with_capacity(spans.len())
+    for sp in spans {
+        lowered_spans.push(to_lower(sp.text))
+    }
+
+    let out = std.bytes.Bytes.with_capacity(step1.len() + 32u64)
+    let cursor: u64 = 0u64
+    let i: u64 = 0u64
+    let any_replaced = false
+
+    while i < spans.len() {
+        let matched_len: u64 = 0u64
+        let matched_repl = ""
+        let preserve_case = false
+
+        for rule in rules {
+            if i + rule.pattern_len > spans.len() { continue }
+            if rule.requires_context {
+                let ctx_ok = false
+                for h in rule.context_hints_folded {
+                    if contains_str(ctx_bag, h) {
+                        ctx_ok = true
+                        break
+                    }
+                }
+                if !ctx_ok { continue }
+            }
+
+            let ok = true
+            let k: u64 = 0u64
+            while k < rule.pattern_len {
+                if lowered_spans[i + k] != rule.pattern_tokens[k] {
+                    ok = false
+                    break
+                }
+                if k > 0u64 {
+                    let gap = step1[spans[i + k - 1u64].end..spans[i + k].start]
+                    if !only_spaces(gap) {
+                        ok = false
+                        break
+                    }
+                }
+                k += 1u64
+            }
+            if ok {
+                matched_len = rule.pattern_len
+                matched_repl = rule.replacement.clone()
+                preserve_case = rule.preserve_sentence_case
+                break
+            }
+        }
+
+        if matched_len > 0u64 {
+            let first_sp = spans[i].clone()
+            let last_sp = spans[i + matched_len - 1u64].clone()
+            out.push_str(step1[cursor..first_sp.start])
+            let starts_upper = match first_cp(first_sp.text) {
+                .Some(cp) => is_latin_upper(cp),
+                .None => false,
+            }
+            if preserve_case && starts_upper {
+                out.push_str(capitalize_first(matched_repl))
+            } else {
+                out.push_str(matched_repl)
+            }
+            cursor = last_sp.end
+            i += matched_len
+            any_replaced = true
+        } else {
+            i += 1u64
+        }
+    }
+
+    if !any_replaced { return move step1 }
+    out.push_str(step1[cursor..step1.len()])
+    try { out.to_str()? } catch { std.Malformed { .. } => step1 }
+}
+
+pub fn extract_preserved_proper_words(snap: LexiconSnapshot) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in snap.saved {
+        let toks = extract_tokens(e.term)
+        if !toks.is_empty() {
+            match first_cp(toks[0u64]) {
+                .Some(cp) => {
+                    if is_latin_upper(cp) { out.push(toks[0u64].clone()) }
+                }
+                .None => ()
+            }
+        }
+    }
+    for r in snap.auto_corrections {
+        if !r.requires_context || r.hits >= 2u64 {
+            let toks = extract_tokens(r.right_phrase)
+            if !toks.is_empty() {
+                match first_cp(toks[0u64]) {
+                    .Some(cp) => {
+                        if is_latin_upper(cp) { out.push(toks[0u64].clone()) }
+                    }
+                    .None => ()
+                }
+            }
+        }
+    }
+    move out
+}
+
+pub fn load_lexicon(path: str) -> LexiconSnapshot needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists(path) ?? false) {
+        return LexiconSnapshot {}
+    }
+    try {
+        let raw = std.sys.Fs.read_text(path)?
+        std.json.decode<LexiconSnapshot>(raw)?
+    } catch {
+        std.sys.IoError { .. } => LexiconSnapshot {},
+        std.Malformed { .. } => LexiconSnapshot {},
+        std.json.Bad { .. } => LexiconSnapshot {},
+    }
+}
+
+pub fn save_lexicon(path: str, snap: LexiconSnapshot) needs { std.sys.Fs } {
+    let encoded = std.json.encode(snap)
+    try {
+        let dir = std.path.parent(path)?
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.write_text(path, encoded)?
+    } catch {
+        std.NotFound { .. } => (),
+        std.sys.IoError { .. } => (),
+    }
+}

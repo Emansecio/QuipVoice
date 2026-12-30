@@ -1,0 +1,10 @@
+# Build & runtime caches
+.blood/
+.build/
+dist/
+*.o
+*.log
+
+# macOS clutter
+.DS_Store
+._*

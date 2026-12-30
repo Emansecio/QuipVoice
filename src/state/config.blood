@@ -1,0 +1,165 @@
+namespace quip_voice.state
+
+@derive(std.Json)
+pub struct AppConfig {
+    pub active_pack_id: str = "en-es-it-pt"
+    pub language_mode: str = "AUTO"
+    pub selected_mic_uid: str = ""
+    pub show_overlay: bool = true
+    pub auto_learn_memory: bool = true
+    pub filler_cleanup: bool = false
+    pub sound_cues: bool = true
+    pub standby_idle_sec: i64 = 45i64
+}
+
+@derive(std.Json)
+pub struct MicDevice {
+    pub uid: str = ""
+    pub name: str = ""
+    pub is_default: bool = false
+}
+
+@derive(std.Json)
+pub struct EngineStatus {
+    pub state: str = "standby"
+    pub pack: str = "en-es-it-pt"
+    pub pack_ready: bool = false
+    pub ram_mb: f64 = 0.0
+    pub version: u64 = 10u64
+    pub langs: str = "pt,en,es,it"
+    pub has_vad: bool = false
+    pub has_lid: bool = false
+    pub has_para: bool = false
+    pub error: str = ""
+}
+
+@derive(std.Json)
+pub struct FocusedContext {
+    pub prefix: str = ""
+    pub bundle: str = ""
+}
+
+@derive(std.Json)
+pub struct FinalDictationPayload {
+    pub text: str = ""
+    pub lang: str = "PT"
+    pub dur_ms: i64 = 0i64
+    pub proc_ms: i64 = 0i64
+    pub rtf_x1000: i64 = 0i64
+    pub prefix: str = ""
+    pub suffix: str = ""
+    pub app: str = ""
+}
+
+@derive(std.Json)
+pub struct CorrectionObservedPayload {
+    pub dictated: str = ""
+    pub edited: str = ""
+    pub prefix: str = ""
+}
+
+@derive(std.Json)
+pub struct DownloadStatusPayload {
+    pub pack: str = ""
+    pub status: str = ""
+}
+
+pub fn app_data_dir(home: str) -> str {
+    std.path.join(std.path.join(std.path.join(home, "Library"), "Application Support"), "QuipVoice")
+}
+
+pub fn models_dir(home: str) -> str {
+    std.path.join(app_data_dir(home), "models")
+}
+
+pub fn config_path(home: str) -> str {
+    std.path.join(app_data_dir(home), "config.json")
+}
+
+pub fn history_path(home: str) -> str {
+    std.path.join(app_data_dir(home), "history.json")
+}
+
+pub fn lexicon_path(home: str) -> str {
+    std.path.join(app_data_dir(home), "memory.json")
+}
+
+pub fn load_config(path: str) -> AppConfig needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists(path) ?? false) {
+        return AppConfig {}
+    }
+    try {
+        let raw = std.sys.Fs.read_text(path)?
+        std.json.decode<AppConfig>(raw)?
+    } catch {
+        std.sys.IoError { .. } => AppConfig {},
+        std.Malformed { .. } => AppConfig {},
+        std.json.Bad { .. } => AppConfig {},
+    }
+}
+
+pub fn save_config(path: str, cfg: AppConfig) needs { std.sys.Fs } {
+    let encoded = std.json.encode(cfg)
+    try {
+        let dir = std.path.parent(path)?
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.write_text(path, encoded)?
+    } catch {
+        std.NotFound { .. } => (),
+        std.sys.IoError { .. } => (),
+    }
+}
+
+pub fn parse_mics(raw: str) -> Vec<MicDevice> {
+    if raw.is_empty() { return [] }
+    try {
+        std.json.decode<Vec<MicDevice>>(raw)?
+    } catch {
+        std.json.Bad { .. } => [],
+    }
+}
+
+pub fn parse_engine_status(raw: str) -> EngineStatus {
+    if raw.is_empty() { return EngineStatus {} }
+    try {
+        std.json.decode<EngineStatus>(raw)?
+    } catch {
+        std.json.Bad { .. } => EngineStatus {},
+    }
+}
+
+pub fn parse_focused_context(raw: str) -> FocusedContext {
+    if raw.is_empty() { return FocusedContext {} }
+    try {
+        std.json.decode<FocusedContext>(raw)?
+    } catch {
+        std.json.Bad { .. } => FocusedContext {},
+    }
+}
+
+pub fn parse_final_payload(raw: str) -> FinalDictationPayload {
+    if raw.is_empty() { return FinalDictationPayload {} }
+    try {
+        std.json.decode<FinalDictationPayload>(raw)?
+    } catch {
+        std.json.Bad { .. } => FinalDictationPayload {},
+    }
+}
+
+pub fn parse_correction_payload(raw: str) -> CorrectionObservedPayload {
+    if raw.is_empty() { return CorrectionObservedPayload {} }
+    try {
+        std.json.decode<CorrectionObservedPayload>(raw)?
+    } catch {
+        std.json.Bad { .. } => CorrectionObservedPayload {},
+    }
+}
+
+pub fn parse_download_payload(raw: str) -> DownloadStatusPayload {
+    if raw.is_empty() { return DownloadStatusPayload {} }
+    try {
+        std.json.decode<DownloadStatusPayload>(raw)?
+    } catch {
+        std.json.Bad { .. } => DownloadStatusPayload {},
+    }
+}

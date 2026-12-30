@@ -1,0 +1,154 @@
+namespace quip_voice.dictation
+
+@derive(Copy, Eq, Show)
+pub enum CapContext {
+    SentenceStart
+    Continuation
+}
+
+priv fn is_closing_punct(cp: u32) -> bool {
+    cp == 34u32 || cp == 39u32 || cp == 41u32 || cp == 93u32 || cp == 125u32
+        || cp == 0x201Du32 || cp == 0x2019u32 || cp == 0x00BBu32
+}
+
+priv fn is_opening_punct(cp: u32) -> bool {
+    cp == 34u32 || cp == 39u32 || cp == 40u32 || cp == 91u32 || cp == 123u32
+        || cp == 0x201Cu32 || cp == 0x2018u32 || cp == 0x00ABu32
+}
+
+priv fn is_sentence_end(cp: u32) -> bool {
+    cp == 46u32 || cp == 33u32 || cp == 63u32 || cp == 10u32 || cp == 13u32 || cp == 0x2026u32
+}
+
+priv fn is_no_leading_space_cp(cp: u32) -> bool {
+    cp == 44u32 || cp == 46u32 || cp == 33u32 || cp == 63u32 || cp == 59u32
+        || cp == 58u32 || cp == 41u32 || cp == 93u32 || cp == 125u32 || cp == 10u32
+}
+
+priv fn is_no_space_after_prefix_cp(cp: u32) -> bool {
+    cp == 40u32 || cp == 91u32 || cp == 123u32 || cp == 34u32 || cp == 47u32
+        || cp == 10u32 || cp == 13u32 || cp == 0x201Cu32 || cp == 0x2018u32
+}
+
+pub fn detect_cap_context(prefix_before_cursor: str) -> CapContext {
+    if prefix_before_cursor.is_empty() { return .SentenceStart }
+    let cps: Vec<u32> = []
+    for cp in prefix_before_cursor.chars() {
+        let v: u32 = cp
+        cps.push(v)
+    }
+    let idx = cps.len()
+    while idx > 0u64 {
+        idx -= 1u64
+        let cp = cps[idx]
+        if cp == 10u32 || cp == 13u32 { return .SentenceStart }
+        if quip_voice.memory.is_whitespace_cp(cp) { continue }
+        while idx > 0u64 && is_closing_punct(cps[idx]) {
+            idx -= 1u64
+        }
+        if is_closing_punct(cps[idx]) { return .SentenceStart }
+        return if is_sentence_end(cps[idx]) { .SentenceStart } else { .Continuation }
+    }
+    .SentenceStart
+}
+
+pub fn apply_filler_cleanup(raw: str) -> str {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return "" }
+    let cleaned = trimmed
+        .replace(" ééé ", " ")
+        .replace(" ããã ", " ")
+        .replace(" hmmm ", " ")
+        .replace(" uhm ", " ")
+    quip_voice.memory.normalize_spaces(cleaned)
+}
+
+priv fn should_preserve_initial_cap(word: str, preserved_proper: Vec<str>) -> bool {
+    if word.is_empty() { return false }
+    if word == "I" || word == "I'm" || word == "I've" || word == "I'll" || word == "I'd" {
+        return true
+    }
+    for p in preserved_proper {
+        if quip_voice.memory.eq_ignore_case(p, word) { return true }
+    }
+    quip_voice.memory.has_internal_upper(word)
+}
+
+/// Formats dictated text for the active field context (smart capitalization and spacing).
+pub fn format_for_delivery(
+    raw_text: str,
+    prefix_before_cursor: str,
+    suffix_after_cursor: str,
+    filler_cleanup: bool,
+    preserved_proper: Vec<str>,
+) -> str {
+    let text = if filler_cleanup { apply_filler_cleanup(raw_text) } else { raw_text.trim() }
+    if text.is_empty() { return "" }
+
+    // Check if suffix begins with a lowercase letter (splicing mid-sentence).
+    let suffix_has_lower = false
+    for cp in suffix_after_cursor.chars() {
+        if quip_voice.memory.is_whitespace_cp(cp) { continue }
+        suffix_has_lower = quip_voice.memory.is_latin_lower(cp)
+        break
+    }
+    if suffix_has_lower && text.ends_with(".") && !text.ends_with("..") {
+        let cut = text.len() - 1u64
+        text = text[0u64..cut].trim()
+        if text.is_empty() { return "" }
+    }
+
+    let cap_ctx = detect_cap_context(prefix_before_cursor)
+    let spans = quip_voice.memory.extract_word_spans(text)
+    if !spans.is_empty() {
+        let first_word = spans[0u64].text.clone()
+        match cap_ctx {
+            .SentenceStart => {
+                text = quip_voice.memory.capitalize_first(text)
+            }
+            .Continuation => {
+                if !should_preserve_initial_cap(first_word, preserved_proper) {
+                    text = quip_voice.memory.lowercase_first_letter(text)
+                }
+            }
+        }
+    }
+
+    // Add natural leading/trailing space when splicing into existing text.
+    let last_prefix_cp: Option<u32> = .None
+    for cp in prefix_before_cursor.chars() {
+        last_prefix_cp = .Some(cp)
+    }
+    let first_text_cp = quip_voice.memory.first_cp(text)
+    let needs_leading_space = match (last_prefix_cp, first_text_cp) {
+        (.Some(lp), .Some(ft)) => {
+            !quip_voice.memory.is_whitespace_cp(lp)
+                && !is_no_space_after_prefix_cp(lp)
+                && !is_no_leading_space_cp(ft)
+        }
+        _ => false,
+    }
+
+    let last_text_cp: Option<u32> = .None
+    for cp in text.chars() {
+        last_text_cp = .Some(cp)
+    }
+    let first_suffix_cp = quip_voice.memory.first_cp(suffix_after_cursor)
+    let needs_trailing_space = match (last_text_cp, first_suffix_cp) {
+        (.Some(lt), .Some(fs)) => {
+            !quip_voice.memory.is_whitespace_cp(lt)
+                && !quip_voice.memory.is_whitespace_cp(fs)
+                && !is_no_leading_space_cp(fs)
+        }
+        _ => false,
+    }
+
+    if !needs_leading_space && !needs_trailing_space {
+        return move text
+    }
+    let b = std.bytes.Bytes.with_capacity(text.len() + 2u64)
+    if needs_leading_space { b.push_byte(32u8) }
+    b.push_str(text)
+    if needs_trailing_space { b.push_byte(32u8) }
+    try { b.to_str()? } catch { std.Malformed { .. } => text }
+}

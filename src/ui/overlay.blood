@@ -1,0 +1,85 @@
+namespace quip_voice.ui
+
+/// Ultra-minimalist Hex-sized Luminous floating pill (118 x 30 pt, transparent OverlayHud).
+/// Zero black corners, zero extra chrome: slim spectral rim + live voice bars + brief delivery tick.
+/// Note: `.Idle` (hidden boot/standby frame) renders the exact `.Recording` bar capsule so the
+/// cached GPU texture & glass pipeline are pre-warmed and Press #1 never flashes a stale fallback!
+pub fn draw_overlay_pill(s: AppState, mut v: ui.View<Msg>) {
+    let is_recording = s.phase == .Recording || s.phase == .Idle
+    let is_finalizing = s.phase == .Finalizing
+    let is_delivered = s.phase == .Delivered
+
+    let rim_color = if is_recording {
+        spectral_blue()
+    } else if is_finalizing {
+        spectral_violet()
+    } else if is_delivered {
+        status_ok()
+    } else {
+        border_hover()
+    }
+
+    let pill_st = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(0x0E0F12u32, 0.92)),
+        corners: .Capsule,
+        border_w: if is_recording || is_finalizing { 1.5 } else { 1.0 },
+        border: .Some(rim_color),
+        glass: .Pill,
+        glass_rim: .Some(ui.GlassRim {
+            width: if is_recording || is_finalizing { 1.5 } else { 1.0 },
+            glow_spread: 10.0,
+            glow: if is_recording || is_finalizing { 0.16 } else { 0.08 },
+            prism: if is_recording { 0.45 } else if is_finalizing { 0.30 } else { 0.0 },
+            sheen: 0.50,
+            corner: 0.35,
+            wash: 0.03,
+        }),
+        pad: ui.Insets.xy(12.0, 0.0),
+    })
+
+    v.row("ov_pill", ui.Box { w: .Fill, h: .Fill, gap: 4.0, align: .Center, justify: .Center, style: pill_st }) { mut v =>
+        if is_recording {
+            // 11 slim live bars reacting symmetrically to voice amplitude (subtle baseline contour at t=0)
+            let base: Vec<f32> = [3.5, 4.0, 4.5, 5.0, 5.5, 6.0, 5.5, 5.0, 4.5, 4.0, 3.5]
+            let i: u64 = 0u64
+            while i < 11u64 {
+                let amp = if i < s.wave_bars.len() { s.wave_bars[i] } else { 0.0 }
+                let h = base[i] + amp * 12.0
+                let col = if i < 4u64 {
+                    accent_blue_text()
+                } else if i < 7u64 {
+                    text_display()
+                } else {
+                    accent_violet_text()
+                }
+                let bar_st = v.style(ui.Style { bg: .Some(col), corners: .Capsule })
+                v.rect("wb_$i", ui.Box { w: .Fixed { pt: 2.5 }, h: .Fixed { pt: h }, style: bar_st })
+                i += 1u64
+            }
+        } else if is_finalizing {
+            // Smoothly breathing violet dots while TinyASR finishes the final pass
+            let p1 = if s.wave_bars.len() > 2u64 { s.wave_bars[2u64] } else { 0.3 }
+            let p2 = if s.wave_bars.len() > 5u64 { s.wave_bars[5u64] } else { 0.6 }
+            let p3 = if s.wave_bars.len() > 8u64 { s.wave_bars[8u64] } else { 0.3 }
+            let s1 = 4.0 + p1 * 3.0
+            let s2 = 4.5 + p2 * 3.2
+            let s3 = 4.0 + p3 * 3.0
+            let d1 = v.style(ui.Style { bg: .Some(accent_blue_text()), corners: .Circle })
+            let d2 = v.style(ui.Style { bg: .Some(accent_violet_text()), corners: .Circle })
+            let d3 = v.style(ui.Style { bg: .Some(spectral_violet()), corners: .Circle })
+            v.rect("fd1", ui.Box { w: .Fixed { pt: s1 }, h: .Fixed { pt: s1 }, style: d1 })
+            v.rect("fd2", ui.Box { w: .Fixed { pt: s2 }, h: .Fixed { pt: s2 }, style: d2 })
+            v.rect("fd3", ui.Box { w: .Fixed { pt: s3 }, h: .Fixed { pt: s3 }, style: d3 })
+        } else if is_delivered {
+            let ic_st = v.style(ui.Style { color: .Some(status_ok()) })
+            let lbl_st = v.style(ui.Style { color: .Some(text_display()), font: font_xs_medium() })
+            v.icon_styled("ov_ok", "checkmark", ui.Size { w: 12.0, h: 12.0 }, ui.IconSpec { weight: 2u8, pt_size: 11.0 }, ic_st)
+            let lbl = if s.overlay_status.is_empty() { "Colado" } else { s.overlay_status }
+            v.text("ov_lbl", lbl, lbl_st)
+        } else {
+            let lbl_st = v.style(ui.Style { color: .Some(text_secondary()), font: font_xs_medium() })
+            let lbl = if s.overlay_status.is_empty() { "Sem fala" } else { s.overlay_status }
+            v.text("ov_notice", lbl, lbl_st)
+        }
+    }
+}

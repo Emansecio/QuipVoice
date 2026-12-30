@@ -1,0 +1,2430 @@
+#if !__has_feature(objc_arc)
+#error "quip_bridge.m requires -fobjc-arc"
+#endif
+
+#import <AVFoundation/AVFoundation.h>
+#import <ApplicationServices/ApplicationServices.h>
+#import <AudioToolbox/AudioToolbox.h>
+#import <Carbon/Carbon.h>
+#import <Cocoa/Cocoa.h>
+#import <CoreAudio/CoreAudio.h>
+#import <objc/runtime.h>
+
+#include <dispatch/dispatch.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <mach/mach.h>
+#include <malloc/malloc.h>
+#include <math.h>
+#include <os/lock.h>
+#include <pthread.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/sysctl.h>
+#include <sys/time.h>
+#include <time.h>
+#include <unistd.h>
+#include <zlib.h>
+
+#include "quip_bridge.h"
+#include "tinyasr.h"
+#include "tinylid.h"
+
+// ---------------------------------------------------------------------------
+// Utility helpers
+// ---------------------------------------------------------------------------
+
+// ---------------------------------------------------------------------------
+// Lightweight file logger (~/Library/Logs/QuipVoice.log) for live diagnostics
+// ---------------------------------------------------------------------------
+
+static os_unfair_lock g_log_lock = OS_UNFAIR_LOCK_INIT;
+static FILE *g_log_file = NULL;
+
+static void quip_log(const char *fmt, ...) {
+    os_unfair_lock_lock(&g_log_lock);
+    if (!g_log_file) {
+        NSString *logDir = [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Logs"];
+        [[NSFileManager defaultManager] createDirectoryAtPath:logDir withIntermediateDirectories:YES attributes:nil error:nil];
+        NSString *logPath = [logDir stringByAppendingPathComponent:@"QuipVoice.log"];
+        g_log_file = fopen(logPath.fileSystemRepresentation, "w");
+    }
+    if (g_log_file) {
+        struct timeval tv;
+        gettimeofday(&tv, NULL);
+        struct tm tm_now;
+        localtime_r(&tv.tv_sec, &tm_now);
+        fprintf(g_log_file, "[%02d:%02d:%02d.%03d] ", tm_now.tm_hour, tm_now.tm_min, tm_now.tm_sec, (int)(tv.tv_usec / 1000));
+        va_list ap;
+        va_start(ap, fmt);
+        vfprintf(g_log_file, fmt, ap);
+        va_end(ap);
+        fputc('\n', g_log_file);
+        fflush(g_log_file);
+    }
+    os_unfair_lock_unlock(&g_log_lock);
+}
+
+static double quip_monotonic_sec(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+}
+
+static int64_t quip_wall_ms(void) {
+    struct timeval tv;
+    gettimeofday(&tv, NULL);
+    return (int64_t)tv.tv_sec * 1000LL + (int64_t)(tv.tv_usec / 1000);
+}
+
+static NSString *quip_nsstring(const uint8_t *bytes, size_t len) {
+    if (!bytes || len == 0) return @"";
+    NSString *s = [[NSString alloc] initWithBytes:bytes length:len encoding:NSUTF8StringEncoding];
+    return s ?: @"";
+}
+
+static int32_t quip_copy_nsstring(NSString *s, uint8_t *buf, size_t cap) {
+    if (!buf || cap == 0 || !s) return 0;
+    NSData *data = [s dataUsingEncoding:NSUTF8StringEncoding];
+    if (!data || data.length == 0) return 0;
+    size_t n = data.length < cap ? data.length : cap;
+    memcpy(buf, data.bytes, n);
+    return (int32_t)n;
+}
+
+static NSString *quip_json_escape(NSString *s) {
+    if (!s) return @"";
+    NSMutableString *out = [NSMutableString stringWithCapacity:s.length + 16];
+    for (NSUInteger i = 0; i < s.length; i++) {
+        unichar c = [s characterAtIndex:i];
+        switch (c) {
+            case '"':  [out appendString:@"\\\""]; break;
+            case '\\': [out appendString:@"\\\\"]; break;
+            case '\n': [out appendString:@"\\n"]; break;
+            case '\r': [out appendString:@"\\r"]; break;
+            case '\t': [out appendString:@"\\t"]; break;
+            default:
+                if (c < 0x20) {
+                    [out appendFormat:@"\\u%04x", c];
+                } else {
+                    [out appendFormat:@"%C", c];
+                }
+                break;
+        }
+    }
+    return out;
+}
+
+static uint32_t quip_perf_cores(void) {
+    int32_t p = 0;
+    size_t sz = sizeof(p);
+    if (sysctlbyname("hw.perflevel0.physicalcpu", &p, &sz, NULL, 0) == 0 && p > 0) {
+        return (uint32_t)(p > 6 ? 6 : p);
+    }
+    return 4;
+}
+
+static double quip_process_rss_mb(void) {
+    struct task_vm_info vm;
+    mach_msg_type_number_t vm_count = TASK_VM_INFO_COUNT;
+    if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vm, &vm_count) == KERN_SUCCESS && vm.phys_footprint > 0) {
+        return (double)vm.phys_footprint / (1024.0 * 1024.0);
+    }
+    struct mach_task_basic_info info;
+    mach_msg_type_number_t count = MACH_TASK_BASIC_INFO_COUNT;
+    if (task_info(mach_task_self(), MACH_TASK_BASIC_INFO, (task_info_t)&info, &count) == KERN_SUCCESS) {
+        return (double)info.resident_size / (1024.0 * 1024.0);
+    }
+    return 0.0;
+}
+
+static void quip_trim_malloc_zones(void) {
+    malloc_zone_pressure_relief(NULL, 0);
+}
+
+static void quip_gcd_parallel_for(void *user, size_t n, tinyasr_task task, void *ctx) {
+    (void)user;
+    dispatch_apply_f(n, DISPATCH_APPLY_AUTO, ctx, task);
+}
+
+static uint8_t *quip_read_file_bytes(const char *path, size_t *out_len) {
+    *out_len = 0;
+    FILE *f = fopen(path, "rb");
+    if (!f) return NULL;
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return NULL; }
+    long sz = ftell(f);
+    if (sz <= 0) { fclose(f); return NULL; }
+    rewind(f);
+    uint8_t *buf = (uint8_t *)malloc((size_t)sz);
+    if (!buf) { fclose(f); return NULL; }
+    size_t rd = fread(buf, 1, (size_t)sz, f);
+    fclose(f);
+    if (rd != (size_t)sz) { free(buf); return NULL; }
+    *out_len = rd;
+    return buf;
+}
+
+static BOOL quip_gunzip_file(NSString *srcPath, NSString *dstPath) {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    if (![fm fileExistsAtPath:srcPath]) return NO;
+    NSString *tmpPath = [dstPath stringByAppendingString:@".tmp"];
+    [fm removeItemAtPath:tmpPath error:nil];
+
+    gzFile gz = gzopen(srcPath.fileSystemRepresentation, "rb");
+    if (!gz) return NO;
+    FILE *out = fopen(tmpPath.fileSystemRepresentation, "wb");
+    if (!out) { gzclose(gz); return NO; }
+
+    uint8_t buf[65536];
+    BOOL ok = YES;
+    int n = 0;
+    while ((n = gzread(gz, buf, sizeof(buf))) > 0) {
+        if (fwrite(buf, 1, (size_t)n, out) != (size_t)n) {
+            ok = NO;
+            break;
+        }
+    }
+    if (n < 0) ok = NO;
+    fclose(out);
+    gzclose(gz);
+
+    if (!ok) {
+        [fm removeItemAtPath:tmpPath error:nil];
+        return NO;
+    }
+    [fm removeItemAtPath:dstPath error:nil];
+    return [fm moveItemAtPath:tmpPath toPath:dstPath error:nil];
+}
+
+// ---------------------------------------------------------------------------
+// Thread-safe event ring + pipe wakeup
+// ---------------------------------------------------------------------------
+
+typedef struct {
+    uint32_t kind;
+    NSData  *payload;
+} QuipEvent;
+
+#define QUIP_EVENT_RING_CAP 128
+
+static int g_wake_pipe[2] = {-1, -1};
+static os_unfair_lock g_event_lock = OS_UNFAIR_LOCK_INIT;
+static QuipEvent g_event_ring[QUIP_EVENT_RING_CAP];
+static uint32_t g_event_head = 0;
+static uint32_t g_event_tail = 0;
+
+static void quip_signal_wake(void) {
+    if (g_wake_pipe[1] >= 0) {
+        uint8_t b = 1;
+        ssize_t unused = write(g_wake_pipe[1], &b, 1);
+        (void)unused;
+    }
+}
+
+static void quip_push_event(uint32_t kind, NSString *payload) {
+    NSData *data = payload.length > 0 ? [payload dataUsingEncoding:NSUTF8StringEncoding] : nil;
+    os_unfair_lock_lock(&g_event_lock);
+    uint32_t next_tail = (g_event_tail + 1u) % QUIP_EVENT_RING_CAP;
+    if (next_tail == g_event_head) {
+        // Drop oldest live update if full so final/control events never drop.
+        g_event_ring[g_event_head].payload = nil;
+        g_event_head = (g_event_head + 1u) % QUIP_EVENT_RING_CAP;
+    }
+    g_event_ring[g_event_tail].kind = kind;
+    g_event_ring[g_event_tail].payload = data;
+    g_event_tail = next_tail;
+    os_unfair_lock_unlock(&g_event_lock);
+    quip_signal_wake();
+}
+
+// ---------------------------------------------------------------------------
+// Bridge global state
+// ---------------------------------------------------------------------------
+
+static BOOL g_initialized = NO;
+static NSString *g_models_dir = nil;
+static NSString *g_assets_dir = nil;
+
+// Config (guarded by g_cfg_lock)
+static os_unfair_lock g_cfg_lock = OS_UNFAIR_LOCK_INIT;
+static NSString *g_pack_id = @"en-es-it-pt";
+static NSString *g_lang_mode = @"AUTO";
+static NSString *g_selected_mic_uid = @"";
+static int32_t   g_standby_idle_sec = 45;
+static int32_t   g_sound_cues = 1;
+static NSString *g_bias_title = @"";
+static NSString *g_bias_caption = @"";
+static NSString *g_bias_desc = @"";
+
+// Wave bars (11 bars with 120Hz dt-based spring/harmonic physics, guarded by g_wave_lock)
+#define QUIP_WAVE_BARS 11
+static os_unfair_lock g_wave_lock = OS_UNFAIR_LOCK_INIT;
+static float  g_wave_bars[QUIP_WAVE_BARS] = {0};
+static float  g_voice_target = 0.0f;
+static float  g_voice_flux = 0.0f;
+static float  g_voice_env = 0.0f;
+static float  g_wave_phase = 0.0f;
+static double g_wave_last_tick_sec = 0.0;
+static double g_voice_last_pcm_sec = 0.0;
+static NSString *g_live_preview = @"";
+
+// App Nap & latency-critical activity assertions (allows Mac idle sleep; prevents background timer/IPC throttling)
+static os_unfair_lock g_act_lock = OS_UNFAIR_LOCK_INIT;
+static id<NSObject>   g_standby_activity = nil;
+static id<NSObject>   g_capture_activity = nil;
+
+// Zero-alloc SPSC PCM ring buffer (AudioQueue callback -> g_asr_queue; freed in standby!)
+#define QUIP_PCM_RING_CAP 65536u
+static os_unfair_lock g_pcm_lock = OS_UNFAIR_LOCK_INIT;
+static float         *g_pcm_ring = NULL;
+static uint32_t       g_pcm_head = 0;
+static uint32_t       g_pcm_tail = 0;
+static uint64_t       g_pcm_token = 0;
+static BOOL           g_pcm_drain_scheduled = NO;
+
+// Dedicated high-QoS queue for AudioQueue so mic startup never stalls UI or hotkey events.
+static dispatch_queue_t g_audio_queue = NULL;
+// Dedicated background queue for Accessibility AXUIElement IPC snapshots (keeps main thread at 0ms stall).
+static dispatch_queue_t g_aux_queue = NULL;
+
+// TinyASR worker queue + state (status snapshots guarded by g_status_lock)
+static os_unfair_lock g_status_lock = OS_UNFAIR_LOCK_INIT;
+static dispatch_queue_t g_asr_queue = NULL;
+static dispatch_source_t g_hibernate_timer = NULL;
+static tinyasr_models *g_asr_models = NULL;
+static TinylidModel   *g_lid_model = NULL;
+static NSString       *g_loaded_pack_id = nil;
+static NSString       *g_engine_state_name = @"standby";
+static NSString       *g_engine_error = @"";
+static BOOL            g_has_vad = NO;
+static BOOL            g_has_lid = NO;
+static BOOL            g_has_para = NO;
+static NSString       *g_supported_langs = @"pt,en,es,it";
+
+static tinyasr_session *g_session = NULL;
+static BOOL             g_session_active = NO;
+static BOOL             g_awaiting_lid = NO;
+static NSString        *g_session_lang = @"pt";
+static float           *g_lid_buf = NULL;
+static size_t           g_lid_buf_len = 0;
+static size_t           g_lid_buf_cap = 0;
+static size_t           g_lid_speech_samples = 0;
+static uint64_t         g_total_samples = 0;
+static double           g_inference_sec = 0.0;
+static uint64_t         g_capture_token = 0;
+static NSMutableArray<NSDictionary *> *g_committed_words = nil;
+static NSMutableArray<NSDictionary *> *g_partial_words = nil;
+
+// Audio capture state (AudioQueueNewInput directly at 16 kHz mono Float32, 16ms chunks = 256 frames!)
+#define QUIP_AQ_BUFFERS 4
+#define QUIP_AQ_FRAMES  256
+static os_unfair_lock      g_audio_lock = OS_UNFAIR_LOCK_INIT;
+static AudioQueueRef       g_aq = NULL;
+static AudioQueueBufferRef g_aq_bufs[QUIP_AQ_BUFFERS] = {NULL, NULL, NULL, NULL};
+static NSString           *g_aq_device_uid = nil;
+static BOOL                g_capturing = NO;
+static uint64_t            g_aq_active_token = 0;
+static BOOL                g_aq_logged_first_pcm = NO;
+static double              g_ptt_down_sec = 0.0;
+
+// Focused field snapshot taken at PTT_DOWN / before delivery
+static os_unfair_lock g_focus_lock = OS_UNFAIR_LOCK_INIT;
+static AXUIElementRef g_focus_elem = NULL;
+static NSString      *g_focus_app_name = @"";
+static NSString      *g_focus_bundle_id = @"";
+static NSString      *g_focus_prefix = @"";
+static NSString      *g_focus_suffix = @"";
+static BOOL           g_focus_editable = NO;
+
+// Post-dictation correction watcher (active max 20s after paste)
+static dispatch_source_t g_watch_timer = NULL;
+static AXUIElementRef    g_watch_elem = NULL;
+static NSString         *g_watch_bundle_id = nil;
+static NSString         *g_watch_prefix = nil;
+static NSString         *g_watch_suffix = nil;
+static NSString         *g_watch_injected = nil;
+static NSString         *g_watch_full_after_paste = nil;
+static NSString         *g_watch_latest_text = nil;
+static double            g_watch_last_change_sec = 0.0;
+static double            g_watch_start_sec = 0.0;
+static BOOL              g_watch_captured_paste_baseline = NO;
+
+// Hotkey & menu bar state
+static CFMachPortRef     g_event_tap = NULL;
+static CFRunLoopSourceRef g_event_tap_src = NULL;
+static id                g_global_flags_monitor = nil;
+static id                g_local_flags_monitor = nil;
+static BOOL              g_left_opt_down = NO;
+static BOOL              g_opt_combo_aborted = NO;
+
+@interface QuipTrayTarget : NSObject
+- (void)openMainWindow:(id)sender;
+- (void)quitApp:(id)sender;
+@end
+
+@implementation QuipTrayTarget
+- (void)openMainWindow:(id)sender {
+    (void)sender;
+    quip_push_event(QUIP_EV_TRAY_SHOW, @"");
+    [NSApp activateIgnoringOtherApps:YES];
+}
+- (void)quitApp:(id)sender {
+    (void)sender;
+    quip_log("trayQuit -> terminating app");
+    [NSApp terminate:nil];
+}
+@end
+
+static NSStatusItem   *g_status_item = nil;
+static QuipTrayTarget *g_tray_target = nil;
+static NSImage        *g_tray_img_idle = nil;
+static NSImage        *g_tray_img_rec = nil;
+static NSImage        *g_tray_img_busy = nil;
+static NSSound        *g_snd_start = nil;
+static NSSound        *g_snd_done = nil;
+static NSSound        *g_snd_cancel = nil;
+
+// Forward declarations
+static void quip_start_audio_capture_internal(void);
+static void quip_stop_audio_capture_internal(void);
+static void quip_stop_correction_watch_internal(BOOL commit_pending);
+static void quip_update_wave_bars_from_pcm(const float *pcm, size_t n);
+
+// ---------------------------------------------------------------------------
+// Focused AXUIElement inspection & correction watcher
+// ---------------------------------------------------------------------------
+
+static BOOL quip_is_terminal_or_editor_bundle(NSString *bundleId) {
+    if (!bundleId || bundleId.length == 0) return NO;
+    static NSSet *bundles = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        bundles = [NSSet setWithArray:@[
+            @"com.apple.Terminal",
+            @"com.googlecode.iterm2",
+            @"com.mitchellh.ghostty",
+            @"dev.warp.Warp-Stable",
+            @"net.kovidgoyal.kitty",
+            @"org.alacritty",
+            @"com.microsoft.VSCode",
+            @"com.todesktop.230313mzl4w4u92", // Cursor
+            @"dev.zed.Zed",
+            @"com.tinyspeck.slackmacgap",
+            @"com.hnc.Discord",
+            @"md.obsidian",
+            @"notion.id"
+        ]];
+    });
+    return [bundles containsObject:bundleId];
+}
+
+static BOOL quip_ax_read_string_attr(AXUIElementRef elem, CFStringRef attr, NSString **outStr) {
+    if (!elem) return NO;
+    CFTypeRef val = NULL;
+    if (AXUIElementCopyAttributeValue(elem, attr, &val) != kAXErrorSuccess || !val) {
+        return NO;
+    }
+    BOOL ok = NO;
+    if (CFGetTypeID(val) == CFStringGetTypeID()) {
+        *outStr = [(__bridge NSString *)val copy];
+        ok = YES;
+    }
+    CFRelease(val);
+    return ok;
+}
+
+static BOOL quip_ax_is_editable(AXUIElementRef elem, NSString *bundleId) {
+    if (!elem) return NO;
+    NSString *role = nil;
+    NSString *subrole = nil;
+    quip_ax_read_string_attr(elem, kAXRoleAttribute, &role);
+    quip_ax_read_string_attr(elem, kAXSubroleAttribute, &subrole);
+
+    // Never inspect or paste into password fields.
+    if ([subrole isEqualToString:@"AXSecureTextField"] || [role isEqualToString:@"AXSecureTextField"]) {
+        return NO;
+    }
+    if ([role isEqualToString:(NSString *)kAXTextFieldRole] ||
+        [role isEqualToString:(NSString *)kAXTextAreaRole] ||
+        [role isEqualToString:(NSString *)kAXComboBoxRole] ||
+        [subrole isEqualToString:@"AXSearchField"]) {
+        return YES;
+    }
+    Boolean settable = false;
+    if (AXUIElementIsAttributeSettable(elem, kAXValueAttribute, &settable) == kAXErrorSuccess && settable) {
+        return YES;
+    }
+    CFTypeRef selRange = NULL;
+    if (AXUIElementCopyAttributeValue(elem, kAXSelectedTextRangeAttribute, &selRange) == kAXErrorSuccess && selRange) {
+        CFRelease(selRange);
+        // WebAreas/Electron editors expose selected text range when caret is active.
+        if ([role isEqualToString:@"AXWebArea"] || [role isEqualToString:@"AXGroup"] || quip_is_terminal_or_editor_bundle(bundleId)) {
+            return YES;
+        }
+    }
+    if (quip_is_terminal_or_editor_bundle(bundleId) &&
+        ![role isEqualToString:(NSString *)kAXMenuItemRole] &&
+        ![role isEqualToString:(NSString *)kAXMenuRole]) {
+        return YES;
+    }
+    return NO;
+}
+
+static void quip_snapshot_focused_field_bg(NSString *appName, NSString *bundleId) {
+    AXUIElementRef focused = NULL;
+    BOOL editable = NO;
+    NSString *prefix = @"";
+    NSString *suffix = @"";
+
+    if (AXIsProcessTrusted()) {
+        AXUIElementRef sysWide = AXUIElementCreateSystemWide();
+        CFTypeRef focusedRef = NULL;
+        if (AXUIElementCopyAttributeValue(sysWide, kAXFocusedUIElementAttribute, &focusedRef) == kAXErrorSuccess && focusedRef) {
+            focused = (AXUIElementRef)focusedRef; // retained
+            editable = quip_ax_is_editable(focused, bundleId);
+            if (editable) {
+                NSString *fullText = nil;
+                if (quip_ax_read_string_attr(focused, kAXValueAttribute, &fullText) && fullText.length > 0) {
+                    CFTypeRef rangeRef = NULL;
+                    CFRange sel = CFRangeMake((CFIndex)fullText.length, 0);
+                    if (AXUIElementCopyAttributeValue(focused, kAXSelectedTextRangeAttribute, &rangeRef) == kAXErrorSuccess && rangeRef) {
+                        AXValueGetValue((AXValueRef)rangeRef, kAXValueTypeCFRange, &sel);
+                        CFRelease(rangeRef);
+                    }
+                    NSUInteger loc = sel.location >= 0 ? (NSUInteger)sel.location : fullText.length;
+                    NSUInteger len = sel.length >= 0 ? (NSUInteger)sel.length : 0;
+                    if (loc > fullText.length) loc = fullText.length;
+                    NSUInteger end = (loc + len <= fullText.length) ? (loc + len) : fullText.length;
+                    prefix = [fullText substringToIndex:loc];
+                    suffix = [fullText substringFromIndex:end];
+                }
+            }
+        }
+        CFRelease(sysWide);
+    }
+
+    os_unfair_lock_lock(&g_focus_lock);
+    if (g_focus_elem) CFRelease(g_focus_elem);
+    g_focus_elem = focused; // takes ownership
+    g_focus_app_name = appName ?: @"";
+    g_focus_bundle_id = bundleId ?: @"";
+    g_focus_prefix = prefix;
+    g_focus_suffix = suffix;
+    g_focus_editable = editable;
+    os_unfair_lock_unlock(&g_focus_lock);
+}
+
+static void quip_snapshot_focused_field_async(void) {
+    NSRunningApplication *front = [NSWorkspace sharedWorkspace].frontmostApplication;
+    NSString *appName = [front.localizedName copy] ?: @"";
+    NSString *bundleId = [front.bundleIdentifier copy] ?: @"";
+    if (g_aux_queue) {
+        dispatch_async(g_aux_queue, ^{
+            quip_snapshot_focused_field_bg(appName, bundleId);
+        });
+    } else {
+        quip_snapshot_focused_field_bg(appName, bundleId);
+    }
+}
+
+static NSString *quip_extract_edited_segment(NSString *fullText, NSString *prefix, NSString *suffix) {
+    if (!fullText) return @"";
+    NSString *seg = fullText;
+    if (prefix.length > 0 && [seg hasPrefix:prefix]) {
+        seg = [seg substringFromIndex:prefix.length];
+    }
+    if (suffix.length > 0 && [seg hasSuffix:suffix]) {
+        seg = [seg substringToIndex:seg.length - suffix.length];
+    }
+    return [seg stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+}
+
+static void quip_commit_watch_if_edited(void) {
+    if (!g_watch_injected || !g_watch_latest_text) return;
+    if (g_watch_full_after_paste && [g_watch_latest_text isEqualToString:g_watch_full_after_paste]) {
+        return;
+    }
+    NSString *editedSeg = quip_extract_edited_segment(g_watch_latest_text, g_watch_prefix, g_watch_suffix);
+    NSString *origTrimmed = [g_watch_injected stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (editedSeg.length > 0 && ![editedSeg isEqualToString:origTrimmed]) {
+        NSString *prefixTail = g_watch_prefix.length > 160
+            ? [g_watch_prefix substringFromIndex:g_watch_prefix.length - 160]
+            : (g_watch_prefix ?: @"");
+        NSString *json = [NSString stringWithFormat:
+            @"{\"dictated\":\"%@\",\"edited\":\"%@\",\"prefix\":\"%@\"}",
+            quip_json_escape(origTrimmed),
+            quip_json_escape(editedSeg),
+            quip_json_escape(prefixTail)];
+        quip_push_event(QUIP_EV_CORRECTION_OBSERVED, json);
+        g_watch_full_after_paste = [g_watch_latest_text copy];
+    }
+}
+
+static void quip_stop_correction_watch_internal(BOOL commit_pending) {
+    if (g_watch_timer) {
+        dispatch_source_cancel(g_watch_timer);
+        g_watch_timer = NULL;
+    }
+    if (commit_pending) {
+        quip_commit_watch_if_edited();
+    }
+    if (g_watch_elem) {
+        CFRelease(g_watch_elem);
+        g_watch_elem = NULL;
+    }
+    g_watch_bundle_id = nil;
+    g_watch_prefix = nil;
+    g_watch_suffix = nil;
+    g_watch_injected = nil;
+    g_watch_full_after_paste = nil;
+    g_watch_latest_text = nil;
+    g_watch_captured_paste_baseline = NO;
+}
+
+static void quip_begin_correction_watch(AXUIElementRef elem, NSString *bundleId,
+                                        NSString *prefix, NSString *suffix, NSString *injectedText) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        quip_stop_correction_watch_internal(YES);
+        if (!elem || injectedText.length == 0) return;
+
+        g_watch_elem = (AXUIElementRef)CFRetain(elem);
+        g_watch_bundle_id = [bundleId copy];
+        g_watch_prefix = [prefix copy] ?: @"";
+        g_watch_suffix = [suffix copy] ?: @"";
+        g_watch_injected = [injectedText copy];
+        g_watch_full_after_paste = nil;
+        g_watch_latest_text = nil;
+        g_watch_captured_paste_baseline = NO;
+        g_watch_start_sec = quip_monotonic_sec();
+        g_watch_last_change_sec = g_watch_start_sec;
+
+        dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+        dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, 250 * NSEC_PER_MSEC), 550 * NSEC_PER_MSEC, 100 * NSEC_PER_MSEC);
+        dispatch_source_set_event_handler(timer, ^{
+            double now = quip_monotonic_sec();
+            if (now - g_watch_start_sec >= 20.0) {
+                quip_stop_correction_watch_internal(YES);
+                return;
+            }
+            NSString *curBundle = [NSWorkspace sharedWorkspace].frontmostApplication.bundleIdentifier ?: @"";
+            if (g_watch_bundle_id.length > 0 && ![curBundle isEqualToString:g_watch_bundle_id]) {
+                quip_stop_correction_watch_internal(YES);
+                return;
+            }
+            NSString *curVal = nil;
+            if (!quip_ax_read_string_attr(g_watch_elem, kAXValueAttribute, &curVal)) {
+                quip_stop_correction_watch_internal(YES);
+                return;
+            }
+            if (!g_watch_captured_paste_baseline) {
+                g_watch_captured_paste_baseline = YES;
+                g_watch_full_after_paste = [curVal copy];
+                g_watch_latest_text = [curVal copy];
+                return;
+            }
+            // If field became empty (e.g., user pressed Send), commit last observed edit and stop.
+            if ([curVal stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]].length == 0) {
+                quip_stop_correction_watch_internal(YES);
+                return;
+            }
+            if (![curVal isEqualToString:g_watch_latest_text]) {
+                g_watch_latest_text = [curVal copy];
+                g_watch_last_change_sec = now;
+            } else if (g_watch_full_after_paste && ![curVal isEqualToString:g_watch_full_after_paste] && (now - g_watch_last_change_sec >= 1.6)) {
+                quip_commit_watch_if_edited();
+            }
+        });
+        g_watch_timer = timer;
+        dispatch_resume(timer);
+    });
+}
+
+// ---------------------------------------------------------------------------
+// TinyASR transcript event accumulator (runs on g_asr_queue)
+// ---------------------------------------------------------------------------
+
+static void quip_apply_tinyasr_events(const char *events_json) {
+    if (!events_json || events_json[0] == '\0' || strcmp(events_json, "[]") == 0) return;
+    @autoreleasepool {
+        NSData *data = [NSData dataWithBytesNoCopy:(void *)events_json length:strlen(events_json) freeWhenDone:NO];
+        id parsed = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+        if (![parsed isKindOfClass:[NSArray class]]) return;
+
+        for (id item in (NSArray *)parsed) {
+            if (![item isKindOfClass:[NSDictionary class]]) continue;
+            NSDictionary *ev = (NSDictionary *)item;
+            NSString *type = ev[@"type"];
+            if ([type isEqualToString:@"commit"]) {
+                NSArray *words = ev[@"words"];
+                if ([words isKindOfClass:[NSArray class]]) {
+                    [g_committed_words addObjectsFromArray:words];
+                }
+                [g_partial_words removeAllObjects];
+            } else if ([type isEqualToString:@"replace"]) {
+                [g_committed_words removeAllObjects];
+                NSArray *words = ev[@"words"];
+                if ([words isKindOfClass:[NSArray class]]) {
+                    [g_committed_words addObjectsFromArray:words];
+                }
+                [g_partial_words removeAllObjects];
+            } else if ([type isEqualToString:@"partial"]) {
+                [g_partial_words removeAllObjects];
+                NSArray *openW = ev[@"open"];
+                NSArray *tailW = ev[@"tail"];
+                if ([openW isKindOfClass:[NSArray class]]) [g_partial_words addObjectsFromArray:openW];
+                if ([tailW isKindOfClass:[NSArray class]]) [g_partial_words addObjectsFromArray:tailW];
+            }
+        }
+    }
+}
+
+static NSString *quip_build_final_text(void) {
+    NSArray *src = g_committed_words.count > 0 ? g_committed_words : g_partial_words;
+    NSMutableString *sb = [NSMutableString string];
+    for (NSDictionary *w in src) {
+        NSString *txt = w[@"text"];
+        if (![txt isKindOfClass:[NSString class]] || txt.length == 0) continue;
+        BOOL joinFlag = [w[@"join"] boolValue];
+        BOOL needsSpace = sb.length > 0 && !joinFlag &&
+            ![txt hasPrefix:@"\n"] && ![sb hasSuffix:@" "] && ![sb hasSuffix:@"\n"];
+        if (needsSpace) [sb appendString:@" "];
+        [sb appendString:txt];
+    }
+    NSString *res = [sb stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if ([res hasSuffix:@"..."] && ![res hasSuffix:@"...."]) {
+        NSString *trimmed = [[res substringToIndex:res.length - 3] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if (trimmed.length > 0) res = trimmed;
+    }
+    return res;
+}
+
+// ---------------------------------------------------------------------------
+// TinyASR model loading, standby hibernation & streaming (on g_asr_queue)
+// ---------------------------------------------------------------------------
+
+static void quip_cancel_hibernate_timer_locked(void) {
+    if (g_hibernate_timer) {
+        dispatch_source_cancel(g_hibernate_timer);
+        g_hibernate_timer = NULL;
+    }
+}
+
+static void quip_set_engine_state(NSString *state, NSString *err) {
+    os_unfair_lock_lock(&g_status_lock);
+    g_engine_state_name = [state copy] ?: @"standby";
+    if (err != nil) g_engine_error = [err copy];
+    NSString *snap = g_engine_state_name;
+    os_unfair_lock_unlock(&g_status_lock);
+    quip_push_event(QUIP_EV_ENGINE_STATE, snap);
+}
+
+static void quip_notify_engine_state(void) {
+    os_unfair_lock_lock(&g_status_lock);
+    NSString *snap = g_engine_state_name ?: @"standby";
+    os_unfair_lock_unlock(&g_status_lock);
+    quip_push_event(QUIP_EV_ENGINE_STATE, snap);
+}
+
+static BOOL quip_unpack_bundled_models_sync(void) {
+    if (!g_models_dir || !g_assets_dir) return NO;
+    NSFileManager *fm = [NSFileManager defaultManager];
+    [fm createDirectoryAtPath:g_models_dir withIntermediateDirectories:YES attributes:nil error:nil];
+
+    NSArray *pairs = @[
+        @[@"en-es-it-pt.tzf.gz", @"en-es-it-pt.tzf"],
+        @[@"silero_vad.onnx.gz", @"silero_vad.onnx"],
+        @[@"tinylid.bin.gz",     @"tinylid.bin"],
+        @[@"tinypar.tpar.gz",    @"tinypar.tpar"]
+    ];
+    BOOL any_ok = YES;
+    for (NSArray *pair in pairs) {
+        NSString *src = [g_assets_dir stringByAppendingPathComponent:pair[0]];
+        NSString *dst = [g_models_dir stringByAppendingPathComponent:pair[1]];
+        NSDictionary *attrs = [fm attributesOfItemAtPath:dst error:nil];
+        if (!attrs || [attrs fileSize] < 4096) {
+            if ([fm fileExistsAtPath:src]) {
+                if (!quip_gunzip_file(src, dst)) {
+                    any_ok = NO;
+                }
+            }
+        }
+    }
+    return any_ok;
+}
+
+static void quip_close_session_on_asr_queue(void) {
+    if (g_session) {
+        tinyasr_session_free(g_session);
+        g_session = NULL;
+    }
+    g_session_active = NO;
+    g_awaiting_lid = NO;
+    g_lid_buf_len = 0;
+    g_lid_speech_samples = 0;
+    [g_committed_words removeAllObjects];
+    [g_partial_words removeAllObjects];
+    quip_trim_malloc_zones();
+}
+
+static void quip_hibernate_on_asr_queue(void) {
+    quip_cancel_hibernate_timer_locked();
+    if (g_session_active || g_capturing) return;
+    if (g_lid_model) {
+        tinylid_free(g_lid_model);
+        g_lid_model = NULL;
+    }
+    if (g_asr_models) {
+        tinyasr_free(g_asr_models);
+        g_asr_models = NULL;
+    }
+    if (g_lid_buf) {
+        free(g_lid_buf);
+        g_lid_buf = NULL;
+        g_lid_buf_cap = 0;
+        g_lid_buf_len = 0;
+    }
+    os_unfair_lock_lock(&g_pcm_lock);
+    if (g_pcm_ring && !g_capturing) {
+        free(g_pcm_ring);
+        g_pcm_ring = NULL;
+        g_pcm_head = 0;
+        g_pcm_tail = 0;
+        g_pcm_drain_scheduled = NO;
+    }
+    os_unfair_lock_unlock(&g_pcm_lock);
+    g_loaded_pack_id = nil;
+    os_unfair_lock_lock(&g_status_lock);
+    g_has_lid = NO;
+    os_unfair_lock_unlock(&g_status_lock);
+    quip_trim_malloc_zones();
+    quip_log("tinyasr hibernated (footprint=%.1fMB)", quip_process_rss_mb());
+    quip_set_engine_state(@"standby", nil);
+}
+
+static void quip_schedule_hibernate_on_asr_queue(void) {
+    quip_cancel_hibernate_timer_locked();
+    os_unfair_lock_lock(&g_cfg_lock);
+    int32_t idleSec = g_standby_idle_sec;
+    os_unfair_lock_unlock(&g_cfg_lock);
+    if (idleSec <= 0) return;
+
+    dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, g_asr_queue);
+    dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, (int64_t)idleSec * NSEC_PER_SEC), DISPATCH_TIME_FOREVER, 500 * NSEC_PER_MSEC);
+    dispatch_source_set_event_handler(timer, ^{
+        quip_hibernate_on_asr_queue();
+    });
+    g_hibernate_timer = timer;
+    dispatch_resume(timer);
+}
+
+static BOOL quip_ensure_models_loaded_on_asr_queue(NSString *packId, BOOL needLid) {
+    if (g_asr_models && [g_loaded_pack_id isEqualToString:packId]) {
+        if (needLid && !g_lid_model) {
+            NSString *lidPath = [g_models_dir stringByAppendingPathComponent:@"tinylid.bin"];
+            NSString *vadPath = [g_models_dir stringByAppendingPathComponent:@"silero_vad.onnx"];
+            size_t lidLen = 0, vadLen = 0;
+            uint8_t *lidBytes = quip_read_file_bytes(lidPath.fileSystemRepresentation, &lidLen);
+            if (lidBytes && lidLen > 0) {
+                g_lid_model = tinylid_load(lidBytes, lidLen);
+                free(lidBytes);
+                if (g_lid_model) {
+                    uint8_t *vadBytes = quip_read_file_bytes(vadPath.fileSystemRepresentation, &vadLen);
+                    if (vadBytes && vadLen > 0) {
+                        tinylid_set_vad(g_lid_model, vadBytes, vadLen);
+                        free(vadBytes);
+                    }
+                    tinylid_set_threads(g_lid_model, 1);
+                    os_unfair_lock_lock(&g_status_lock);
+                    g_has_lid = YES;
+                    os_unfair_lock_unlock(&g_status_lock);
+                }
+            }
+        }
+        return YES;
+    }
+
+    quip_close_session_on_asr_queue();
+    if (g_lid_model) { tinylid_free(g_lid_model); g_lid_model = NULL; }
+    if (g_asr_models) { tinyasr_free(g_asr_models); g_asr_models = NULL; }
+
+    quip_unpack_bundled_models_sync();
+
+    NSString *asrPath = [g_models_dir stringByAppendingPathComponent:[NSString stringWithFormat:@"%@.tzf", packId]];
+    NSString *vadPath = [g_models_dir stringByAppendingPathComponent:@"silero_vad.onnx"];
+    NSString *paraPath = [g_models_dir stringByAppendingPathComponent:@"tinypar.tpar"];
+    NSString *lidPath = [g_models_dir stringByAppendingPathComponent:@"tinylid.bin"];
+
+    quip_set_engine_state(@"loading", @"");
+    double loadT0 = quip_monotonic_sec();
+
+    char err[512];
+    memset(err, 0, sizeof(err));
+    tinyasr_models *m = tinyasr_load_file(asrPath.fileSystemRepresentation, vadPath.fileSystemRepresentation, err, sizeof(err));
+    if (!m) {
+        quip_set_engine_state(@"error", [NSString stringWithUTF8String:err[0] ? err : "Falha ao carregar TinyASR"]);
+        return NO;
+    }
+
+    NSFileManager *fm = [NSFileManager defaultManager];
+    BOOL hasVad = [fm fileExistsAtPath:vadPath];
+    BOOL hasPara = NO;
+    if ([fm fileExistsAtPath:paraPath]) {
+        char perr[256];
+        memset(perr, 0, sizeof(perr));
+        if (tinyasr_set_para_file(m, paraPath.fileSystemRepresentation, perr, sizeof(perr))) {
+            hasPara = YES;
+        }
+    }
+
+    uint32_t pcores = quip_perf_cores();
+    tinyasr_set_parallel_for(m, quip_gcd_parallel_for, NULL, pcores);
+
+    g_asr_models = m;
+    g_loaded_pack_id = [packId copy];
+
+    NSMutableArray<NSString *> *langs = [NSMutableArray array];
+    uint32_t lc = tinyasr_lang_count(m);
+    for (uint32_t i = 0; i < lc; i++) {
+        const char *code = tinyasr_lang(m, i);
+        if (code) [langs addObject:[NSString stringWithUTF8String:code]];
+    }
+    NSString *langsStr = [langs componentsJoinedByString:@","];
+
+    BOOL hasLid = NO;
+    if (needLid && [fm fileExistsAtPath:lidPath]) {
+        size_t lidLen = 0, vadLen = 0;
+        uint8_t *lidBytes = quip_read_file_bytes(lidPath.fileSystemRepresentation, &lidLen);
+        if (lidBytes && lidLen > 0) {
+            g_lid_model = tinylid_load(lidBytes, lidLen);
+            free(lidBytes);
+            if (g_lid_model) {
+                uint8_t *vadBytes = quip_read_file_bytes(vadPath.fileSystemRepresentation, &vadLen);
+                if (vadBytes && vadLen > 0) {
+                    tinylid_set_vad(g_lid_model, vadBytes, vadLen);
+                    free(vadBytes);
+                }
+                tinylid_set_threads(g_lid_model, 1);
+                hasLid = YES;
+            }
+        }
+    }
+
+    os_unfair_lock_lock(&g_status_lock);
+    g_has_vad = hasVad;
+    g_has_para = hasPara;
+    g_has_lid = hasLid;
+    g_supported_langs = langsStr;
+    g_engine_state_name = @"ready";
+    g_engine_error = @"";
+    os_unfair_lock_unlock(&g_status_lock);
+    quip_log("tinyasr loaded %s in %.1f ms (vad=%d para=%d lid=%d rss=%.1fMB)",
+             packId.UTF8String, (quip_monotonic_sec() - loadT0) * 1000.0,
+             hasVad ? 1 : 0, hasPara ? 1 : 0, hasLid ? 1 : 0, quip_process_rss_mb());
+    quip_notify_engine_state();
+    return YES;
+}
+
+static void quip_apply_bias_to_session(void) {
+    if (!g_session) return;
+    os_unfair_lock_lock(&g_cfg_lock);
+    NSString *title = g_bias_title;
+    NSString *caption = g_bias_caption;
+    NSString *desc = g_bias_desc;
+    os_unfair_lock_unlock(&g_cfg_lock);
+
+    const char *ct = title.length > 0 ? title.UTF8String : NULL;
+    const char *cc = caption.length > 0 ? caption.UTF8String : NULL;
+    const char *cd = desc.length > 0 ? desc.UTF8String : NULL;
+    if (ct || cc || cd) {
+        tinyasr_session_set_context(g_session, ct, cd, cc, 1.5f);
+    }
+}
+
+static void quip_promote_lid_on_asr_queue(void) {
+    g_awaiting_lid = NO;
+    NSString *chosen = @"pt";
+    if (g_lid_model && g_lid_buf && g_lid_buf_len > 0) {
+        char langOut[32];
+        memset(langOut, 0, sizeof(langOut));
+        float prob = 0.0f;
+        os_unfair_lock_lock(&g_status_lock);
+        NSString *langsCopy = [g_supported_langs copy];
+        os_unfair_lock_unlock(&g_status_lock);
+        const char *cands = langsCopy.length > 0 ? langsCopy.UTF8String : "pt,en";
+        int32_t rc = tinylid_detect(g_lid_model, g_lid_buf, g_lid_buf_len, cands, langOut, sizeof(langOut), &prob);
+        if (rc == 1 && langOut[0] != '\0') {
+            chosen = [NSString stringWithUTF8String:langOut];
+        }
+        // Release TinyLID right after detection to keep RAM low.
+        tinylid_free(g_lid_model);
+        g_lid_model = NULL;
+        os_unfair_lock_lock(&g_status_lock);
+        g_has_lid = NO;
+        os_unfair_lock_unlock(&g_status_lock);
+    }
+    g_session_lang = chosen;
+    char err[256];
+    memset(err, 0, sizeof(err));
+    // low_cpu=1: greedy mid-sentence refresh + 10s EOU window (much lower peak RAM), full beam=4 on final commits!
+    g_session = tinyasr_session_new(g_asr_models, chosen.UTF8String, quip_monotonic_sec, 4, 1, err, sizeof(err));
+    if (g_session) {
+        quip_apply_bias_to_session();
+        if (g_lid_buf && g_lid_buf_len > 0) {
+            double t0 = quip_monotonic_sec();
+            const char *ev = tinyasr_session_push(g_session, g_lid_buf, g_lid_buf_len);
+            g_inference_sec += (quip_monotonic_sec() - t0);
+            quip_apply_tinyasr_events(ev);
+        }
+    }
+    g_lid_buf_len = 0;
+}
+
+static void quip_push_pcm_on_asr_queue(const float *samples, size_t count, uint64_t token) {
+    if (!g_session_active || token != g_capture_token || count == 0 || !g_asr_models) return;
+    g_total_samples += count;
+
+    if (g_awaiting_lid) {
+        if (g_lid_buf_len + count > g_lid_buf_cap) {
+            size_t newCap = (g_lid_buf_len + count) * 2;
+            if (newCap < 24000) newCap = 24000;
+            g_lid_buf = (float *)realloc(g_lid_buf, newCap * sizeof(float));
+            g_lid_buf_cap = newCap;
+        }
+        if (g_lid_buf) {
+            memcpy(g_lid_buf + g_lid_buf_len, samples, count * sizeof(float));
+            g_lid_buf_len += count;
+        }
+        double sq = 0.0;
+        for (size_t i = 0; i < count; i++) sq += (double)samples[i] * (double)samples[i];
+        if (sqrt(sq / (double)count) >= 0.012) {
+            g_lid_speech_samples += count;
+        }
+        if ((g_lid_speech_samples >= 7680 && g_lid_buf_len >= 10240) || g_lid_buf_len >= 16000) {
+            quip_promote_lid_on_asr_queue();
+        }
+        return;
+    }
+
+    if (g_session) {
+        double t0 = quip_monotonic_sec();
+        const char *ev = tinyasr_session_push(g_session, samples, count);
+        g_inference_sec += (quip_monotonic_sec() - t0);
+        quip_apply_tinyasr_events(ev);
+    }
+}
+
+static void quip_drain_pcm_ring_on_asr_queue(uint64_t token) {
+    // Drain contiguous chunks from the pre-allocated SPSC ring into a stack buffer (0 heap allocs!).
+    float chunk[4096];
+    for (;;) {
+        uint32_t take = 0;
+        os_unfair_lock_lock(&g_pcm_lock);
+        if (!g_pcm_ring || g_pcm_token != token) {
+            g_pcm_drain_scheduled = NO;
+            os_unfair_lock_unlock(&g_pcm_lock);
+            return;
+        }
+        uint32_t avail = g_pcm_tail - g_pcm_head;
+        if (avail == 0) {
+            g_pcm_drain_scheduled = NO;
+            os_unfair_lock_unlock(&g_pcm_lock);
+            return;
+        }
+        take = avail > 4096u ? 4096u : avail;
+        uint32_t mask = QUIP_PCM_RING_CAP - 1u;
+        uint32_t pos = g_pcm_head & mask;
+        uint32_t first = QUIP_PCM_RING_CAP - pos;
+        if (first >= take) {
+            memcpy(chunk, g_pcm_ring + pos, (size_t)take * sizeof(float));
+        } else {
+            memcpy(chunk, g_pcm_ring + pos, (size_t)first * sizeof(float));
+            memcpy(chunk + first, g_pcm_ring, (size_t)(take - first) * sizeof(float));
+        }
+        g_pcm_head += take;
+        os_unfair_lock_unlock(&g_pcm_lock);
+
+        @autoreleasepool {
+            quip_push_pcm_on_asr_queue(chunk, (size_t)take, token);
+        }
+    }
+}
+
+static void quip_begin_capture_activity(void) {
+    os_unfair_lock_lock(&g_act_lock);
+    if (!g_capture_activity) {
+        g_capture_activity = [[NSProcessInfo processInfo]
+            beginActivityWithOptions:(NSActivityUserInitiated | NSActivityLatencyCritical)
+                              reason:@"Quip active voice dictation and fluid HUD"];
+    }
+    os_unfair_lock_unlock(&g_act_lock);
+}
+
+static void quip_end_capture_activity(void) {
+    os_unfair_lock_lock(&g_act_lock);
+    id<NSObject> act = g_capture_activity;
+    g_capture_activity = nil;
+    os_unfair_lock_unlock(&g_act_lock);
+    if (act) {
+        [[NSProcessInfo processInfo] endActivity:act];
+    }
+}
+
+// ---------------------------------------------------------------------------
+// CoreAudio AudioQueue 16 kHz mono Float32 capture (16ms chunks, zero-alloc ring!)
+// ---------------------------------------------------------------------------
+
+static void quip_aq_input_cb(
+    void *userData,
+    AudioQueueRef inAQ,
+    AudioQueueBufferRef inBuffer,
+    const AudioTimeStamp *inStartTime,
+    UInt32 inNumPackets,
+    const AudioStreamPacketDescription *inPacketDesc
+) {
+    (void)userData; (void)inStartTime; (void)inNumPackets; (void)inPacketDesc;
+    os_unfair_lock_lock(&g_audio_lock);
+    uint64_t activeTok = g_aq_active_token;
+    BOOL live = g_capturing && (activeTok != 0) && (activeTok == g_capture_token);
+    BOOL logFirst = live && !g_aq_logged_first_pcm;
+    if (logFirst) g_aq_logged_first_pcm = YES;
+    double pttStart = g_ptt_down_sec;
+    os_unfair_lock_unlock(&g_audio_lock);
+
+    if (!live) return;
+
+    if (inBuffer && inBuffer->mAudioData && inBuffer->mAudioDataByteSize >= sizeof(float)) {
+        size_t count = inBuffer->mAudioDataByteSize / sizeof(float);
+        const float *src = (const float *)inBuffer->mAudioData;
+        if (logFirst) {
+            quip_log("audio_first_pcm in %.1f ms (%zu samples)", (quip_monotonic_sec() - pttStart) * 1000.0, count);
+        }
+        quip_update_wave_bars_from_pcm(src, count);
+
+        BOOL needDispatch = NO;
+        os_unfair_lock_lock(&g_pcm_lock);
+        if (!g_pcm_ring) {
+            g_pcm_ring = (float *)malloc((size_t)QUIP_PCM_RING_CAP * sizeof(float));
+            g_pcm_head = 0;
+            g_pcm_tail = 0;
+            g_pcm_token = activeTok;
+        } else if (g_pcm_token != activeTok) {
+            g_pcm_head = 0;
+            g_pcm_tail = 0;
+            g_pcm_token = activeTok;
+            g_pcm_drain_scheduled = NO;
+        }
+        if (g_pcm_ring) {
+            uint32_t freeSpace = QUIP_PCM_RING_CAP - (g_pcm_tail - g_pcm_head);
+            uint32_t n = (uint32_t)(count < freeSpace ? count : freeSpace);
+            if (n > 0) {
+                uint32_t mask = QUIP_PCM_RING_CAP - 1u;
+                uint32_t pos = g_pcm_tail & mask;
+                uint32_t first = QUIP_PCM_RING_CAP - pos;
+                if (first >= n) {
+                    memcpy(g_pcm_ring + pos, src, (size_t)n * sizeof(float));
+                } else {
+                    memcpy(g_pcm_ring + pos, src, (size_t)first * sizeof(float));
+                    memcpy(g_pcm_ring, src + first, (size_t)(n - first) * sizeof(float));
+                }
+                g_pcm_tail += n;
+                if (!g_pcm_drain_scheduled) {
+                    g_pcm_drain_scheduled = YES;
+                    needDispatch = YES;
+                }
+            }
+        }
+        os_unfair_lock_unlock(&g_pcm_lock);
+
+        if (needDispatch) {
+            dispatch_async(g_asr_queue, ^{
+                quip_drain_pcm_ring_on_asr_queue(activeTok);
+            });
+        }
+    }
+
+    AudioQueueEnqueueBuffer(inAQ, inBuffer, 0, NULL);
+}
+
+static void quip_aq_dispose_on_audio_queue(void) {
+    os_unfair_lock_lock(&g_audio_lock);
+    g_aq_active_token = 0;
+    os_unfair_lock_unlock(&g_audio_lock);
+    if (g_aq) {
+        AudioQueueStop(g_aq, true);
+        AudioQueueDispose(g_aq, true);
+        g_aq = NULL;
+    }
+    for (int i = 0; i < QUIP_AQ_BUFFERS; i++) g_aq_bufs[i] = NULL;
+    g_aq_device_uid = nil;
+}
+
+static BOOL quip_aq_ensure_on_audio_queue(NSString *micUid) {
+    NSString *wantUid = micUid ?: @"";
+    if (g_aq && g_aq_device_uid && ![g_aq_device_uid isEqualToString:wantUid]) {
+        quip_aq_dispose_on_audio_queue();
+    }
+    if (g_aq) return YES;
+
+    AudioStreamBasicDescription fmt = {0};
+    fmt.mSampleRate       = 16000.0;
+    fmt.mFormatID         = kAudioFormatLinearPCM;
+    fmt.mFormatFlags      = kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked;
+    fmt.mBytesPerPacket   = sizeof(float);
+    fmt.mFramesPerPacket  = 1;
+    fmt.mBytesPerFrame    = sizeof(float);
+    fmt.mChannelsPerFrame = 1;
+    fmt.mBitsPerChannel   = 32;
+
+    AudioQueueRef q = NULL;
+    OSStatus st = AudioQueueNewInput(&fmt, quip_aq_input_cb, NULL, NULL, NULL, 0, &q);
+    if (st != noErr || !q) {
+        quip_log("AudioQueueNewInput failed: %d", (int)st);
+        return NO;
+    }
+    if (wantUid.length > 0) {
+        CFStringRef uidRef = (__bridge CFStringRef)wantUid;
+        OSStatus dSt = AudioQueueSetProperty(q, kAudioQueueProperty_CurrentDevice, &uidRef, sizeof(uidRef));
+        if (dSt != noErr) {
+            quip_log("AudioQueueSetProperty(CurrentDevice) warning: %d", (int)dSt);
+        }
+    }
+    for (int i = 0; i < QUIP_AQ_BUFFERS; i++) {
+        OSStatus bSt = AudioQueueAllocateBuffer(q, QUIP_AQ_FRAMES * sizeof(float), &g_aq_bufs[i]);
+        if (bSt != noErr || !g_aq_bufs[i]) {
+            AudioQueueDispose(q, true);
+            for (int j = 0; j < QUIP_AQ_BUFFERS; j++) g_aq_bufs[j] = NULL;
+            quip_log("AudioQueueAllocateBuffer failed: %d", (int)bSt);
+            return NO;
+        }
+    }
+    g_aq = q;
+    g_aq_device_uid = [wantUid copy];
+    return YES;
+}
+
+static void quip_aq_prime_once_on_audio_queue(void) {
+    if ([AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio] != AVAuthorizationStatusAuthorized) return;
+    os_unfair_lock_lock(&g_cfg_lock);
+    NSString *micUid = [g_selected_mic_uid copy];
+    os_unfair_lock_unlock(&g_cfg_lock);
+    double t0 = quip_monotonic_sec();
+    if (!quip_aq_ensure_on_audio_queue(micUid)) return;
+    for (int i = 0; i < QUIP_AQ_BUFFERS; i++) {
+        AudioQueueEnqueueBuffer(g_aq, g_aq_bufs[i], 0, NULL);
+    }
+    if (AudioQueueStart(g_aq, NULL) == noErr) {
+        usleep(30000);
+        AudioQueueStop(g_aq, true);
+        quip_log("audio_queue primed in %.1f ms (standby idle)", (quip_monotonic_sec() - t0) * 1000.0);
+    }
+}
+
+static void quip_update_wave_bars_from_pcm(const float *pcm, size_t n) {
+    if (n == 0) return;
+    double sq = 0.0;
+    double diff = 0.0;
+    float peak = 0.0f;
+    float prev = pcm[0];
+    for (size_t i = 0; i < n; i++) {
+        float s = pcm[i];
+        float a = fabsf(s);
+        if (a > peak) peak = a;
+        sq += (double)s * (double)s;
+        diff += (double)fabsf(s - prev);
+        prev = s;
+    }
+    float rms = (float)sqrt(sq / (double)n);
+    float flux = (float)(diff / (double)n);
+    // Soft noise-gated perceptual compression so conversational voice cleanly drives 0.15..0.95
+    float raw = rms * 7.8f + peak * 0.55f;
+    float gated = fmaxf(0.0f, raw - 0.055f);
+    float target = fminf(1.0f, powf(gated, 0.58f));
+    float normFlux = fminf(1.0f, flux * 15.0f);
+    double now = quip_monotonic_sec();
+
+    os_unfair_lock_lock(&g_wave_lock);
+    g_voice_target = target;
+    g_voice_flux = g_voice_flux * 0.45f + normFlux * 0.55f;
+    g_voice_last_pcm_sec = now;
+    os_unfair_lock_unlock(&g_wave_lock);
+}
+
+static void quip_start_audio_capture_internal(void) {
+    os_unfair_lock_lock(&g_audio_lock);
+    if (g_capturing) {
+        os_unfair_lock_unlock(&g_audio_lock);
+        return;
+    }
+    uint64_t token = ++g_capture_token;
+    g_capturing = YES;
+    g_aq_logged_first_pcm = NO;
+    g_ptt_down_sec = quip_monotonic_sec();
+    os_unfair_lock_unlock(&g_audio_lock);
+
+    quip_begin_capture_activity();
+
+    // Reset liquid wave state and wake Blood UI IMMEDIATELY at t=0 BEFORE AudioQueue starts!
+    double now = quip_monotonic_sec();
+    os_unfair_lock_lock(&g_wave_lock);
+    memset(g_wave_bars, 0, sizeof(g_wave_bars));
+    g_voice_target = 0.0f;
+    g_voice_flux = 0.0f;
+    g_voice_env = 0.0f;
+    g_wave_last_tick_sec = now;
+    g_voice_last_pcm_sec = now;
+    g_live_preview = @"";
+    os_unfair_lock_unlock(&g_wave_lock);
+    quip_push_event(QUIP_EV_PTT_DOWN, @"");
+
+    os_unfair_lock_lock(&g_cfg_lock);
+    NSString *packId = [g_pack_id copy];
+    NSString *langMode = [g_lang_mode copy];
+    NSString *micUid = [g_selected_mic_uid copy];
+    int32_t soundCues = g_sound_cues;
+    os_unfair_lock_unlock(&g_cfg_lock);
+
+    // Defer sound cue & tray icon swap by 15ms so Blood's BridgeWake + OverlayHud reveal always runs FIRST (<5ms)!
+    if (soundCues) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 15 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+            os_unfair_lock_lock(&g_audio_lock);
+            BOOL stillLive = g_capturing && (g_capture_token == token);
+            os_unfair_lock_unlock(&g_audio_lock);
+            if (!stillLive) return;
+            if (g_snd_start) {
+                [g_snd_start stop];
+                g_snd_start.volume = 0.25f;
+                [g_snd_start play];
+            } else {
+                quip_bridge_play_cue(0);
+            }
+        });
+    }
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 15 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+        os_unfair_lock_lock(&g_audio_lock);
+        BOOL stillLive = g_capturing && (g_capture_token == token);
+        os_unfair_lock_unlock(&g_audio_lock);
+        if (stillLive) quip_bridge_set_tray_state(1);
+    });
+
+    // Run Accessibility AXUIElement IPC completely off the main thread so UI never stalls!
+    quip_snapshot_focused_field_async();
+    if (g_watch_timer) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            quip_stop_correction_watch_internal(YES);
+        });
+    }
+
+    // Open / wake TinyASR session asynchronously on high-QoS queue.
+    dispatch_async(g_asr_queue, ^{
+        @autoreleasepool {
+            os_unfair_lock_lock(&g_audio_lock);
+            uint64_t curTok = g_capture_token;
+            os_unfair_lock_unlock(&g_audio_lock);
+            if (token != curTok) return;
+            quip_cancel_hibernate_timer_locked();
+            BOOL needLid = [[langMode uppercaseString] isEqualToString:@"AUTO"];
+            if (!quip_ensure_models_loaded_on_asr_queue(packId, needLid)) {
+                return;
+            }
+            quip_close_session_on_asr_queue();
+            g_total_samples = 0;
+            g_inference_sec = 0.0;
+            g_session_active = YES;
+
+            if (needLid && g_lid_model) {
+                g_awaiting_lid = YES;
+                g_session_lang = @"pt";
+            } else {
+                g_awaiting_lid = NO;
+                NSString *target = needLid ? @"pt" : [langMode lowercaseString];
+                g_session_lang = target;
+                char err[256];
+                memset(err, 0, sizeof(err));
+                // low_cpu=1: greedy mid-sentence streaming + 10s EOU window, full beam=4 on final commits!
+                g_session = tinyasr_session_new(g_asr_models, target.UTF8String, quip_monotonic_sec, 4, 1, err, sizeof(err));
+                if (g_session) {
+                    quip_apply_bias_to_session();
+                }
+            }
+        }
+    });
+
+    // Start reused AudioQueue (~28 ms warm start!) off the main thread.
+    dispatch_async(g_audio_queue, ^{
+        os_unfair_lock_lock(&g_audio_lock);
+        BOOL stillActive = g_capturing && (g_capture_token == token);
+        double pttStart = g_ptt_down_sec;
+        os_unfair_lock_unlock(&g_audio_lock);
+        if (!stillActive) return;
+
+        if ([AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio] != AVAuthorizationStatusAuthorized) {
+            quip_log("audio_start aborted: mic permission not authorized");
+            os_unfair_lock_lock(&g_audio_lock);
+            if (g_capture_token == token) g_capturing = NO;
+            os_unfair_lock_unlock(&g_audio_lock);
+            quip_end_capture_activity();
+            quip_bridge_set_tray_state(0);
+            quip_push_event(QUIP_EV_PTT_CANCEL, @"Permissao de microfone pendente");
+            return;
+        }
+
+        if (!quip_aq_ensure_on_audio_queue(micUid)) {
+            os_unfair_lock_lock(&g_audio_lock);
+            if (g_capture_token == token) g_capturing = NO;
+            os_unfair_lock_unlock(&g_audio_lock);
+            quip_end_capture_activity();
+            quip_bridge_set_tray_state(0);
+            quip_push_event(QUIP_EV_PTT_CANCEL, @"Microfone indisponivel");
+            return;
+        }
+
+        os_unfair_lock_lock(&g_audio_lock);
+        g_aq_active_token = token;
+        os_unfair_lock_unlock(&g_audio_lock);
+
+        for (int i = 0; i < QUIP_AQ_BUFFERS; i++) {
+            AudioQueueEnqueueBuffer(g_aq, g_aq_bufs[i], 0, NULL);
+        }
+        OSStatus st = AudioQueueStart(g_aq, NULL);
+        if (st == noErr) {
+            os_unfair_lock_lock(&g_audio_lock);
+            BOOL okNow = g_capturing && (g_capture_token == token);
+            if (!okNow) g_aq_active_token = 0;
+            os_unfair_lock_unlock(&g_audio_lock);
+            if (okNow) {
+                quip_log("audio_start ok (AudioQueue 16kHz 16ms) in %.1f ms", (quip_monotonic_sec() - pttStart) * 1000.0);
+            } else {
+                AudioQueueStop(g_aq, true);
+            }
+        } else {
+            quip_log("AudioQueueStart failed: %d (resetting queue)", (int)st);
+            quip_aq_dispose_on_audio_queue();
+            os_unfair_lock_lock(&g_audio_lock);
+            if (g_capture_token == token) g_capturing = NO;
+            os_unfair_lock_unlock(&g_audio_lock);
+            quip_end_capture_activity();
+            quip_bridge_set_tray_state(0);
+            quip_push_event(QUIP_EV_PTT_CANCEL, @"Erro ao abrir microfone");
+        }
+    });
+}
+
+static void quip_stop_audio_capture_internal(void) {
+    os_unfair_lock_lock(&g_audio_lock);
+    BOOL was = g_capturing;
+    g_capturing = NO;
+    os_unfair_lock_unlock(&g_audio_lock);
+    if (!was) return;
+
+    if (g_audio_queue) {
+        dispatch_async(g_audio_queue, ^{
+            os_unfair_lock_lock(&g_audio_lock);
+            g_aq_active_token = 0;
+            os_unfair_lock_unlock(&g_audio_lock);
+            if (g_aq) {
+                // Stop immediately (clears orange mic dot right away while keeping queue warm for ~28ms next start).
+                AudioQueueStop(g_aq, true);
+            }
+        });
+    }
+    os_unfair_lock_lock(&g_wave_lock);
+    memset(g_wave_bars, 0, sizeof(g_wave_bars));
+    os_unfair_lock_unlock(&g_wave_lock);
+}
+
+static void quip_finish_capture_internal(void) {
+    os_unfair_lock_lock(&g_audio_lock);
+    double held = quip_monotonic_sec() - g_ptt_down_sec;
+    uint64_t token = g_capture_token;
+    os_unfair_lock_unlock(&g_audio_lock);
+    quip_stop_audio_capture_internal();
+
+    if (held < 0.20) {
+        // Brief tap: cancel silently.
+        dispatch_async(g_asr_queue, ^{
+            if (token != g_capture_token) return;
+            quip_close_session_on_asr_queue();
+            quip_schedule_hibernate_on_asr_queue();
+        });
+        quip_end_capture_activity();
+        quip_bridge_set_tray_state(0);
+        quip_push_event(QUIP_EV_PTT_CANCEL, @"short");
+        return;
+    }
+
+    quip_bridge_set_tray_state(2);
+    quip_push_event(QUIP_EV_PTT_UP, @"");
+
+    // Wait briefly on g_audio_queue before flushing g_asr_queue so the final audio tap buffer is enqueued.
+    dispatch_async(g_audio_queue, ^{
+        dispatch_async(g_asr_queue, ^{
+            @autoreleasepool {
+                os_unfair_lock_lock(&g_audio_lock);
+                uint64_t curTok = g_capture_token;
+                os_unfair_lock_unlock(&g_audio_lock);
+                if (token != curTok) return;
+                // Drain any remaining buffered PCM samples from the SPSC ring before finish!
+                quip_drain_pcm_ring_on_asr_queue(token);
+                double finishStart = quip_monotonic_sec();
+                if (g_awaiting_lid && g_lid_buf_len > 0) {
+                    quip_promote_lid_on_asr_queue();
+                }
+                if (g_session) {
+                    double t0 = quip_monotonic_sec();
+                    const char *ev = tinyasr_session_finish(g_session);
+                    g_inference_sec += (quip_monotonic_sec() - t0);
+                    quip_apply_tinyasr_events(ev);
+                }
+                NSString *finalText = quip_build_final_text();
+                NSString *lang = [g_session_lang uppercaseString] ?: @"PT";
+                double durSec = (double)g_total_samples / 16000.0;
+                if (durSec < 0.1) durSec = 0.1;
+                double procMs = g_inference_sec * 1000.0;
+                double finishWallMs = (quip_monotonic_sec() - finishStart) * 1000.0;
+                if (procMs < finishWallMs) procMs = finishWallMs;
+                if (procMs < 1.0) procMs = 1.0;
+                double rtf = (procMs / 1000.0) / durSec;
+
+                quip_close_session_on_asr_queue();
+                quip_schedule_hibernate_on_asr_queue();
+
+                os_unfair_lock_lock(&g_wave_lock);
+                g_live_preview = @"";
+                os_unfair_lock_unlock(&g_wave_lock);
+
+                os_unfair_lock_lock(&g_focus_lock);
+                NSString *prefixTail = g_focus_prefix.length > 200
+                    ? [g_focus_prefix substringFromIndex:g_focus_prefix.length - 200]
+                    : (g_focus_prefix ?: @"");
+                NSString *suffixHead = g_focus_suffix.length > 60
+                    ? [g_focus_suffix substringToIndex:60]
+                    : (g_focus_suffix ?: @"");
+                NSString *appLabel = g_focus_app_name ?: @"";
+                os_unfair_lock_unlock(&g_focus_lock);
+
+                NSString *json = [NSString stringWithFormat:
+                    @"{\"text\":\"%@\",\"lang\":\"%@\",\"dur_ms\":%lld,\"proc_ms\":%lld,\"rtf_x1000\":%lld,\"prefix\":\"%@\",\"suffix\":\"%@\",\"app\":\"%@\"}",
+                    quip_json_escape(finalText),
+                    quip_json_escape(lang),
+                    (long long)llround(durSec * 1000.0),
+                    (long long)llround(procMs),
+                    (long long)llround(rtf * 1000.0),
+                    quip_json_escape(prefixTail),
+                    quip_json_escape(suffixHead),
+                    quip_json_escape(appLabel)];
+
+                quip_end_capture_activity();
+                quip_bridge_set_tray_state(0);
+                quip_push_event(QUIP_EV_FINAL_READY, json);
+            }
+        });
+    });
+}
+
+static void quip_cancel_capture_internal(void) {
+    os_unfair_lock_lock(&g_audio_lock);
+    ++g_capture_token;
+    os_unfair_lock_unlock(&g_audio_lock);
+    quip_stop_audio_capture_internal();
+    quip_end_capture_activity();
+    dispatch_async(g_asr_queue, ^{
+        quip_close_session_on_asr_queue();
+        quip_schedule_hibernate_on_asr_queue();
+    });
+    os_unfair_lock_lock(&g_wave_lock);
+    g_live_preview = @"";
+    os_unfair_lock_unlock(&g_wave_lock);
+    os_unfair_lock_lock(&g_cfg_lock);
+    int32_t soundCues = g_sound_cues;
+    os_unfair_lock_unlock(&g_cfg_lock);
+    if (soundCues) quip_bridge_play_cue(2);
+    quip_bridge_set_tray_state(0);
+    quip_push_event(QUIP_EV_PTT_CANCEL, @"user");
+}
+
+// ---------------------------------------------------------------------------
+// Global Left Option (kVK_Option = 58) hotkey tap
+// ---------------------------------------------------------------------------
+
+static void quip_handle_flags_change(int64_t keycode, CGEventFlags flags) {
+    if (keycode != kVK_Option) return;
+    BOOL altDown = (flags & kCGEventFlagMaskAlternate) != 0;
+    BOOL otherMods = (flags & (kCGEventFlagMaskCommand | kCGEventFlagMaskControl | kCGEventFlagMaskShift)) != 0;
+
+    if (altDown && !g_left_opt_down) {
+        if (otherMods) {
+            g_opt_combo_aborted = YES;
+            return;
+        }
+        g_left_opt_down = YES;
+        g_opt_combo_aborted = NO;
+        quip_log("left_option DOWN");
+        // Fire immediately (0 ms main-queue hop) so the HUD appears on the exact keypress frame!
+        quip_start_audio_capture_internal();
+    } else if (!altDown && g_left_opt_down) {
+        g_left_opt_down = NO;
+        if (g_opt_combo_aborted) {
+            g_opt_combo_aborted = NO;
+            return;
+        }
+        quip_log("left_option UP");
+        quip_finish_capture_internal();
+    }
+}
+
+static CGEventRef quip_event_tap_cb(CGEventTapProxy proxy, CGEventType type, CGEventRef event, void *refcon) {
+    (void)proxy;
+    (void)refcon;
+    if (type == kCGEventTapDisabledByTimeout || type == kCGEventTapDisabledByUserInput) {
+        if (g_event_tap) CGEventTapEnable(g_event_tap, true);
+        return event;
+    }
+    if (type == kCGEventFlagsChanged) {
+        int64_t keycode = CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode);
+        CGEventFlags flags = CGEventGetFlags(event);
+        quip_handle_flags_change(keycode, flags);
+    } else if (type == kCGEventKeyDown && g_left_opt_down) {
+        int64_t keycode = CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode);
+        if (keycode == kVK_Escape) {
+            g_opt_combo_aborted = YES;
+            dispatch_async(dispatch_get_main_queue(), ^{
+                quip_cancel_capture_internal();
+            });
+        } else if ((quip_monotonic_sec() - g_ptt_down_sec) < 0.35) {
+            // User used Option+<key> macOS shortcut; abort PTT cleanly.
+            g_opt_combo_aborted = YES;
+            dispatch_async(dispatch_get_main_queue(), ^{
+                quip_cancel_capture_internal();
+            });
+        }
+    }
+    return event;
+}
+
+static void quip_install_hotkey_tap(void) {
+    if (g_event_tap) return;
+    CGEventMask mask = CGEventMaskBit(kCGEventFlagsChanged) | CGEventMaskBit(kCGEventKeyDown);
+    g_event_tap = CGEventTapCreate(kCGSessionEventTap,
+                                   kCGHeadInsertEventTap,
+                                   kCGEventTapOptionListenOnly,
+                                   mask,
+                                   quip_event_tap_cb,
+                                   NULL);
+    if (g_event_tap) {
+        if (g_global_flags_monitor) {
+            [NSEvent removeMonitor:g_global_flags_monitor];
+            g_global_flags_monitor = nil;
+        }
+        if (g_local_flags_monitor) {
+            [NSEvent removeMonitor:g_local_flags_monitor];
+            g_local_flags_monitor = nil;
+        }
+        g_event_tap_src = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, g_event_tap, 0);
+        CFRunLoopAddSource(CFRunLoopGetMain(), g_event_tap_src, kCFRunLoopCommonModes);
+        CGEventTapEnable(g_event_tap, true);
+        quip_log("hotkey: CGEventTap active (mic=%d ax=%d input=%d)",
+                 [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio] == AVAuthorizationStatusAuthorized,
+                 AXIsProcessTrusted() ? 1 : 0,
+                 CGPreflightListenEventAccess() ? 1 : 0);
+    } else {
+        quip_log("hotkey: CGEventTapCreate NULL (mic=%d ax=%d input=%d) -> using NSEvent fallback",
+                 [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio] == AVAuthorizationStatusAuthorized,
+                 AXIsProcessTrusted() ? 1 : 0,
+                 CGPreflightListenEventAccess() ? 1 : 0);
+        if (!g_global_flags_monitor) {
+            g_global_flags_monitor = [NSEvent addGlobalMonitorForEventsMatchingMask:NSEventMaskFlagsChanged
+                                                                            handler:^(NSEvent *ev) {
+                quip_handle_flags_change((int64_t)ev.keyCode, (CGEventFlags)ev.modifierFlags);
+            }];
+        }
+        if (!g_local_flags_monitor) {
+            g_local_flags_monitor = [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskFlagsChanged
+                                                                          handler:^NSEvent *(NSEvent *ev) {
+                quip_handle_flags_change((int64_t)ev.keyCode, (CGEventFlags)ev.modifierFlags);
+                return ev;
+            }];
+        }
+    }
+}
+
+// Patch Blood's UiAppDelegate so System Settings "Quit & Reopen" and Cmd+Q truly terminate
+// instead of returning NSTerminateCancel (red X close still hides to menu bar!).
+static NSApplicationTerminateReply quip_swizzled_should_terminate(id self, SEL _cmd, NSApplication *sender) {
+    (void)self; (void)_cmd; (void)sender;
+    quip_log("applicationShouldTerminate -> NSTerminateNow");
+    if (g_event_tap) {
+        CGEventTapEnable(g_event_tap, false);
+    }
+    if (g_status_item) {
+        [[NSStatusBar systemStatusBar] removeStatusItem:g_status_item];
+        g_status_item = nil;
+    }
+    return NSTerminateNow;
+}
+
+static void quip_swizzled_cmd_quit(id self, SEL _cmd, id sender) {
+    (void)self; (void)_cmd; (void)sender;
+    quip_log("cmdQuit -> [NSApp terminate:nil]");
+    [NSApp terminate:nil];
+}
+
+static BOOL quip_swizzled_should_reopen(id self, SEL _cmd, NSApplication *sender, BOOL flag) {
+    (void)self; (void)_cmd; (void)sender; (void)flag;
+    quip_push_event(QUIP_EV_TRAY_SHOW, @"");
+    return YES;
+}
+
+static void quip_patch_app_termination(void) {
+    static BOOL patched = NO;
+    if (patched) return;
+    Class cls = NSClassFromString(@"UiAppDelegate");
+    if (!cls) {
+        id del = [NSApp delegate];
+        if (del) cls = [del class];
+    }
+    if (!cls) return;
+    Method mTerm = class_getInstanceMethod(cls, @selector(applicationShouldTerminate:));
+    Method mQuit = class_getInstanceMethod(cls, @selector(cmdQuit:));
+    Method mReopen = class_getInstanceMethod(cls, @selector(applicationShouldHandleReopen:hasVisibleWindows:));
+    if (mTerm) {
+        method_setImplementation(mTerm, (IMP)quip_swizzled_should_terminate);
+    }
+    if (mQuit) {
+        method_setImplementation(mQuit, (IMP)quip_swizzled_cmd_quit);
+    }
+    if (mReopen) {
+        method_setImplementation(mReopen, (IMP)quip_swizzled_should_reopen);
+    }
+    patched = YES;
+    quip_log("patched UiAppDelegate (term=%d quit=%d reopen=%d)",
+             mTerm != NULL ? 1 : 0, mQuit != NULL ? 1 : 0, mReopen != NULL ? 1 : 0);
+}
+
+static void quip_setup_menu_bar(void) {
+    if (g_status_item) return;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        quip_patch_app_termination();
+        // Draw a compact 128x128 Dock icon (~64 KB vs 8.2 MB full 1024@2x rep) while Info.plist serves full AppIcon.icns.
+        NSString *iconPath = [[NSBundle mainBundle] pathForResource:@"AppIcon" ofType:@"icns"];
+        if (iconPath.length > 0) {
+            @autoreleasepool {
+                NSImage *src = [[NSImage alloc] initWithContentsOfFile:iconPath];
+                if (src) {
+                    NSImage *dockIcon = [[NSImage alloc] initWithSize:NSMakeSize(128, 128)];
+                    [dockIcon lockFocus];
+                    [src drawInRect:NSMakeRect(0, 0, 128, 128)
+                           fromRect:NSZeroRect
+                          operation:NSCompositingOperationSourceOver
+                           fraction:1.0];
+                    [dockIcon unlockFocus];
+                    [NSApp setApplicationIconImage:dockIcon];
+                    quip_log("app_icon loaded (128pt compact) from %s", iconPath.UTF8String);
+                }
+            }
+        }
+        if (g_status_item) return;
+        // Pre-cache tray SF Symbols and NSSounds at boot so PTT_DOWN has zero cold-load stall!
+        g_tray_img_idle = [NSImage imageWithSystemSymbolName:@"waveform" accessibilityDescription:@"Quip"];
+        [g_tray_img_idle setTemplate:YES];
+        g_tray_img_rec = [NSImage imageWithSystemSymbolName:@"waveform.circle.fill" accessibilityDescription:@"Quip"];
+        [g_tray_img_rec setTemplate:YES];
+        g_tray_img_busy = [NSImage imageWithSystemSymbolName:@"ellipsis.circle" accessibilityDescription:@"Quip"];
+        [g_tray_img_busy setTemplate:YES];
+
+        g_snd_start  = [[NSSound soundNamed:@"Tink"] copy];
+        g_snd_done   = [[NSSound soundNamed:@"Pop"] copy];
+        g_snd_cancel = [[NSSound soundNamed:@"Basso"] copy];
+        // Silent boot prime of NSSound so CoreAudio output HAL never stalls Press #1!
+        if (g_snd_start) {
+            g_snd_start.volume = 0.0f;
+            [g_snd_start play];
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 120 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+                [g_snd_start stop];
+                g_snd_start.volume = 0.25f;
+            });
+        }
+
+        g_tray_target = [[QuipTrayTarget alloc] init];
+        g_status_item = [[NSStatusBar systemStatusBar] statusItemWithLength:NSVariableStatusItemLength];
+        if (g_status_item.button) {
+            if (g_tray_img_idle) {
+                g_status_item.button.image = g_tray_img_idle;
+            } else {
+                g_status_item.button.title = @"Quip";
+            }
+            g_status_item.button.toolTip = @"Quip (Option esquerdo para ditar)";
+        }
+        NSMenu *menu = [[NSMenu alloc] initWithTitle:@"Quip"];
+        NSMenuItem *openItem = [[NSMenuItem alloc] initWithTitle:@"Abrir Quip" action:@selector(openMainWindow:) keyEquivalent:@""];
+        openItem.target = g_tray_target;
+        [menu addItem:openItem];
+        [menu addItem:[NSMenuItem separatorItem]];
+        NSMenuItem *quitItem = [[NSMenuItem alloc] initWithTitle:@"Sair do Quip" action:@selector(quitApp:) keyEquivalent:@"q"];
+        quitItem.target = g_tray_target;
+        [menu addItem:quitItem];
+        g_status_item.menu = menu;
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Public C ABI
+// ---------------------------------------------------------------------------
+
+int32_t quip_bridge_init(const uint8_t *models_dir, size_t models_dir_len,
+                         const uint8_t *assets_dir, size_t assets_dir_len) {
+    if (g_initialized) return 1;
+    g_initialized = YES;
+    g_models_dir = quip_nsstring(models_dir, models_dir_len);
+    g_assets_dir = quip_nsstring(assets_dir, assets_dir_len);
+    if (![[NSFileManager defaultManager] fileExistsAtPath:[g_assets_dir stringByAppendingPathComponent:@"en-es-it-pt.tzf.gz"]]) {
+        NSString *bundleModels = [[[NSBundle mainBundle] resourcePath] stringByAppendingPathComponent:@"models"];
+        if (bundleModels.length > 0 && [[NSFileManager defaultManager] fileExistsAtPath:bundleModels]) {
+            g_assets_dir = bundleModels;
+        }
+    }
+    g_committed_words = [NSMutableArray array];
+    g_partial_words = [NSMutableArray array];
+
+    if (pipe(g_wake_pipe) == 0) {
+        int f0 = fcntl(g_wake_pipe[0], F_GETFL, 0);
+        fcntl(g_wake_pipe[0], F_SETFL, f0 | O_NONBLOCK);
+        int f1 = fcntl(g_wake_pipe[1], F_GETFL, 0);
+        fcntl(g_wake_pipe[1], F_SETFL, f1 | O_NONBLOCK);
+    }
+
+    dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0);
+    g_asr_queue = dispatch_queue_create("io.quip.tinyasr", attr);
+    g_audio_queue = dispatch_queue_create("io.quip.audio", attr);
+    dispatch_queue_attr_t auxAttr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0);
+    g_aux_queue = dispatch_queue_create("io.quip.aux", auxAttr);
+
+    // Disable App Nap timer/event coalescing while still allowing Mac idle/display sleep (0% idle CPU).
+    os_unfair_lock_lock(&g_act_lock);
+    if (!g_standby_activity) {
+        g_standby_activity = [[NSProcessInfo processInfo]
+            beginActivityWithOptions:NSActivityUserInitiatedAllowingIdleSystemSleep
+                              reason:@"Quip low-latency Left Option hotkey wakeup"];
+    }
+    os_unfair_lock_unlock(&g_act_lock);
+
+    // Unpack bundled .gz models and prewarm TinyASR on boot so the very first Option hold streams at t=0.
+    dispatch_async(g_asr_queue, ^{
+        quip_unpack_bundled_models_sync();
+        NSFileManager *fm = [NSFileManager defaultManager];
+        BOOL hv = [fm fileExistsAtPath:[g_models_dir stringByAppendingPathComponent:@"silero_vad.onnx"]];
+        BOOL hp = [fm fileExistsAtPath:[g_models_dir stringByAppendingPathComponent:@"tinypar.tpar"]];
+        BOOL hl = [fm fileExistsAtPath:[g_models_dir stringByAppendingPathComponent:@"tinylid.bin"]];
+        os_unfair_lock_lock(&g_status_lock);
+        g_has_vad = hv;
+        g_has_para = hp;
+        g_has_lid = hl;
+        os_unfair_lock_unlock(&g_status_lock);
+        quip_set_engine_state(@"standby", nil);
+    });
+
+    dispatch_async(g_audio_queue, ^{
+        quip_aq_prime_once_on_audio_queue();
+    });
+
+    dispatch_async(dispatch_get_main_queue(), ^{
+        quip_install_hotkey_tap();
+        quip_setup_menu_bar();
+    });
+
+    return 1;
+}
+
+void quip_bridge_shutdown(void) {
+    if (!g_initialized) return;
+    g_initialized = NO;
+    quip_stop_audio_capture_internal();
+    quip_stop_correction_watch_internal(NO);
+
+    if (g_event_tap) {
+        CGEventTapEnable(g_event_tap, false);
+        if (g_event_tap_src) {
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), g_event_tap_src, kCFRunLoopCommonModes);
+            CFRelease(g_event_tap_src);
+            g_event_tap_src = NULL;
+        }
+        CFRelease(g_event_tap);
+        g_event_tap = NULL;
+    }
+    if (g_global_flags_monitor) {
+        [NSEvent removeMonitor:g_global_flags_monitor];
+        g_global_flags_monitor = nil;
+    }
+    if (g_local_flags_monitor) {
+        [NSEvent removeMonitor:g_local_flags_monitor];
+        g_local_flags_monitor = nil;
+    }
+    if (g_status_item) {
+        [[NSStatusBar systemStatusBar] removeStatusItem:g_status_item];
+        g_status_item = nil;
+    }
+    if (g_aux_queue) {
+        dispatch_sync(g_aux_queue, ^{});
+    }
+    if (g_audio_queue) {
+        dispatch_sync(g_audio_queue, ^{
+            quip_aq_dispose_on_audio_queue();
+        });
+    }
+    if (g_asr_queue) {
+        dispatch_sync(g_asr_queue, ^{
+            quip_close_session_on_asr_queue();
+            quip_hibernate_on_asr_queue();
+        });
+    }
+    quip_end_capture_activity();
+    os_unfair_lock_lock(&g_act_lock);
+    id<NSObject> sAct = g_standby_activity;
+    g_standby_activity = nil;
+    os_unfair_lock_unlock(&g_act_lock);
+    if (sAct) {
+        [[NSProcessInfo processInfo] endActivity:sAct];
+    }
+    if (g_wake_pipe[0] >= 0) { close(g_wake_pipe[0]); g_wake_pipe[0] = -1; }
+    if (g_wake_pipe[1] >= 0) { close(g_wake_pipe[1]); g_wake_pipe[1] = -1; }
+}
+
+int32_t quip_bridge_wake_fd(void) {
+    return g_wake_pipe[0];
+}
+
+uint64_t quip_bridge_poll_event(uint8_t *payload_buf, size_t payload_cap) {
+    // Drain pipe bytes non-blockingly.
+    if (g_wake_pipe[0] >= 0) {
+        uint8_t tmp[64];
+        while (read(g_wake_pipe[0], tmp, sizeof(tmp)) > 0) {}
+    }
+
+    uint32_t kind = QUIP_EV_NONE;
+    NSData *payload = nil;
+
+    os_unfair_lock_lock(&g_event_lock);
+    if (g_event_head != g_event_tail) {
+        kind = g_event_ring[g_event_head].kind;
+        payload = g_event_ring[g_event_head].payload;
+        g_event_ring[g_event_head].payload = nil;
+        g_event_head = (g_event_head + 1u) % QUIP_EVENT_RING_CAP;
+    }
+    os_unfair_lock_unlock(&g_event_lock);
+
+    uint32_t copied = 0;
+    if (payload && payload.length > 0 && payload_buf && payload_cap > 0) {
+        size_t n = payload.length < payload_cap ? payload.length : payload_cap;
+        memcpy(payload_buf, payload.bytes, n);
+        copied = (uint32_t)n;
+    }
+    if (kind == QUIP_EV_PTT_DOWN) {
+        os_unfair_lock_lock(&g_audio_lock);
+        double pttStart = g_ptt_down_sec;
+        os_unfair_lock_unlock(&g_audio_lock);
+        quip_log("ui_polled PTT_DOWN in %.1f ms", (quip_monotonic_sec() - pttStart) * 1000.0);
+    }
+    return ((uint64_t)kind << 32) | (uint64_t)copied;
+}
+
+uint32_t quip_bridge_permissions(void) {
+    uint32_t mask = 0;
+    if ([AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio] == AVAuthorizationStatusAuthorized) {
+        mask |= 1u;
+    }
+    if (AXIsProcessTrusted()) {
+        mask |= 2u;
+    }
+    if (CGPreflightListenEventAccess()) {
+        mask |= 4u;
+    }
+    // Retry installing event tap automatically once user grants permission!
+    if ((mask & 6u) != 0 && !g_event_tap) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            quip_install_hotkey_tap();
+        });
+    }
+    return mask;
+}
+
+void quip_bridge_request_mic_permission(void) {
+    [AVCaptureDevice requestAccessForMediaType:AVMediaTypeAudio completionHandler:^(BOOL granted) {
+        (void)granted;
+        quip_signal_wake();
+    }];
+}
+
+void quip_bridge_open_privacy_pane(int32_t kind) {
+    NSString *urlStr = @"x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone";
+    if (kind == 1) {
+        NSDictionary *opts = @{(__bridge id)kAXTrustedCheckOptionPrompt: @YES};
+        AXIsProcessTrustedWithOptions((__bridge CFDictionaryRef)opts);
+        urlStr = @"x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility";
+    } else if (kind == 2) {
+        CGRequestListenEventAccess();
+        urlStr = @"x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent";
+    }
+    NSURL *url = [NSURL URLWithString:urlStr];
+    if (url) {
+        [[NSWorkspace sharedWorkspace] openURL:url];
+    }
+}
+
+int32_t quip_bridge_list_mics(uint8_t *buf, size_t cap) {
+    AudioDeviceID defaultId = kAudioObjectUnknown;
+    UInt32 defSize = sizeof(defaultId);
+    AudioObjectPropertyAddress defProp = {
+        kAudioHardwarePropertyDefaultInputDevice,
+        kAudioObjectPropertyScopeGlobal,
+        kAudioObjectPropertyElementMain
+    };
+    AudioObjectGetPropertyData(kAudioObjectSystemObject, &defProp, 0, NULL, &defSize, &defaultId);
+
+    AudioObjectPropertyAddress prop = {
+        kAudioHardwarePropertyDevices,
+        kAudioObjectPropertyScopeGlobal,
+        kAudioObjectPropertyElementMain
+    };
+    UInt32 size = 0;
+    if (AudioObjectGetPropertyDataSize(kAudioObjectSystemObject, &prop, 0, NULL, &size) != noErr || size == 0) {
+        return quip_copy_nsstring(@"[]", buf, cap);
+    }
+    UInt32 count = size / sizeof(AudioDeviceID);
+    AudioDeviceID *devs = (AudioDeviceID *)malloc(size);
+    if (!devs) return quip_copy_nsstring(@"[]", buf, cap);
+
+    NSMutableString *json = [NSMutableString stringWithString:@"["];
+    BOOL first = YES;
+    if (AudioObjectGetPropertyData(kAudioObjectSystemObject, &prop, 0, NULL, &size, devs) == noErr) {
+        for (UInt32 i = 0; i < count; i++) {
+            // Check if device has input channels.
+            AudioObjectPropertyAddress streamProp = {
+                kAudioDevicePropertyStreamConfiguration,
+                kAudioDevicePropertyScopeInput,
+                kAudioObjectPropertyElementMain
+            };
+            UInt32 scSize = 0;
+            if (AudioObjectGetPropertyDataSize(devs[i], &streamProp, 0, NULL, &scSize) != noErr || scSize == 0) continue;
+            AudioBufferList *abl = (AudioBufferList *)malloc(scSize);
+            UInt32 inputChannels = 0;
+            if (abl) {
+                if (AudioObjectGetPropertyData(devs[i], &streamProp, 0, NULL, &scSize, abl) == noErr) {
+                    for (UInt32 b = 0; b < abl->mNumberBuffers; b++) {
+                        inputChannels += abl->mBuffers[b].mNumberChannels;
+                    }
+                }
+                free(abl);
+            }
+            if (inputChannels == 0) continue;
+
+            CFStringRef uidRef = NULL;
+            CFStringRef nameRef = NULL;
+            UInt32 s1 = sizeof(uidRef), s2 = sizeof(nameRef);
+            AudioObjectPropertyAddress uidProp = { kAudioDevicePropertyDeviceUID, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain };
+            AudioObjectPropertyAddress nameProp = { kAudioObjectPropertyName, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain };
+            AudioObjectGetPropertyData(devs[i], &uidProp, 0, NULL, &s1, &uidRef);
+            AudioObjectGetPropertyData(devs[i], &nameProp, 0, NULL, &s2, &nameRef);
+            NSString *uid = uidRef ? (__bridge NSString *)uidRef : @"";
+            NSString *name = nameRef ? (__bridge NSString *)nameRef : @"Microfone";
+            if (!first) [json appendString:@","];
+            first = NO;
+            [json appendFormat:@"{\"uid\":\"%@\",\"name\":\"%@\",\"is_default\":%@}",
+                quip_json_escape(uid),
+                quip_json_escape(name),
+                (devs[i] == defaultId ? @"true" : @"false")];
+            if (uidRef) CFRelease(uidRef);
+            if (nameRef) CFRelease(nameRef);
+        }
+    }
+    free(devs);
+    [json appendString:@"]"];
+    return quip_copy_nsstring(json, buf, cap);
+}
+
+void quip_bridge_set_mic(const uint8_t *uid, size_t uid_len) {
+    NSString *s = quip_nsstring(uid, uid_len);
+    os_unfair_lock_lock(&g_cfg_lock);
+    g_selected_mic_uid = s;
+    os_unfair_lock_unlock(&g_cfg_lock);
+    if (g_audio_queue) {
+        dispatch_async(g_audio_queue, ^{
+            os_unfair_lock_lock(&g_audio_lock);
+            BOOL busy = g_capturing;
+            os_unfair_lock_unlock(&g_audio_lock);
+            if (!busy) {
+                quip_aq_prime_once_on_audio_queue();
+            }
+        });
+    }
+}
+
+void quip_bridge_get_wave_bars(float *bars, size_t count) {
+    if (!bars || count == 0) return;
+    double now = quip_monotonic_sec();
+
+    os_unfair_lock_lock(&g_wave_lock);
+    float dt = (g_wave_last_tick_sec > 0.0) ? (float)(now - g_wave_last_tick_sec) : 0.016f;
+    if (dt < 0.002f) dt = 0.002f;
+    if (dt > 0.050f) dt = 0.050f;
+    g_wave_last_tick_sec = now;
+
+    // Decay target smoothly if no PCM arrived in >90ms (silence or initial hardware wake)
+    float target = g_voice_target;
+    if ((now - g_voice_last_pcm_sec) > 0.09) {
+        target *= expf(-dt / 0.08f);
+        g_voice_target = target;
+    }
+
+    // Fast responsive attack, silky glide release (independent of 60Hz/120Hz frame rate)
+    float envTau = (target > g_voice_env) ? 0.026f : 0.115f;
+    float envAlpha = 1.0f - expf(-dt / envTau);
+    g_voice_env += (target - g_voice_env) * envAlpha;
+
+    // Continuous harmonic liquid wave phase across the 11 symmetric bars
+    g_wave_phase += dt * (4.4f + g_voice_env * 7.2f + g_voice_flux * 3.8f);
+    if (g_wave_phase > 6283.185f) g_wave_phase -= 6283.185f;
+
+    for (int b = 0; b < QUIP_WAVE_BARS; b++) {
+        float d = fabsf((float)b - 5.0f) / 5.0f;
+        float bell = 1.0f - 0.58f * d * d;
+        float w1 = 0.5f + 0.5f * sinf(g_wave_phase - (float)b * 0.62f);
+        float w2 = 0.5f + 0.5f * sinf(g_wave_phase * 1.618f + (float)b * 0.94f);
+        float ripple = 0.56f * w1 + 0.44f * w2;
+        float idleShimmer = (0.045f + 0.065f * w1) * bell;
+        float voiceDrive = g_voice_env * bell * (0.34f + 0.66f * ripple);
+        float desired = fminf(1.0f, idleShimmer + voiceDrive);
+        float cur = g_wave_bars[b];
+        float barTau = (desired > cur) ? 0.024f : 0.095f;
+        float barAlpha = 1.0f - expf(-dt / barTau);
+        g_wave_bars[b] = cur + (desired - cur) * barAlpha;
+    }
+
+    for (size_t i = 0; i < count; i++) {
+        bars[i] = (i < QUIP_WAVE_BARS) ? g_wave_bars[i] : 0.0f;
+    }
+    os_unfair_lock_unlock(&g_wave_lock);
+}
+
+void quip_bridge_configure_asr(const uint8_t *pack_id, size_t pack_id_len,
+                               const uint8_t *lang_mode, size_t lang_mode_len,
+                               int32_t standby_idle_sec, int32_t sound_cues) {
+    NSString *p = quip_nsstring(pack_id, pack_id_len);
+    NSString *l = quip_nsstring(lang_mode, lang_mode_len);
+    os_unfair_lock_lock(&g_cfg_lock);
+    if (p.length > 0) g_pack_id = p;
+    if (l.length > 0) g_lang_mode = l;
+    g_standby_idle_sec = standby_idle_sec;
+    g_sound_cues = sound_cues;
+    os_unfair_lock_unlock(&g_cfg_lock);
+}
+
+void quip_bridge_set_bias_context(const uint8_t *title, size_t title_len,
+                                  const uint8_t *caption, size_t caption_len,
+                                  const uint8_t *desc, size_t desc_len) {
+    NSString *t = quip_nsstring(title, title_len);
+    NSString *c = quip_nsstring(caption, caption_len);
+    NSString *d = quip_nsstring(desc, desc_len);
+    os_unfair_lock_lock(&g_cfg_lock);
+    g_bias_title = t;
+    g_bias_caption = c;
+    g_bias_desc = d;
+    os_unfair_lock_unlock(&g_cfg_lock);
+}
+
+void quip_bridge_prewarm_asr(void) {
+    if (!g_asr_queue) return;
+    os_unfair_lock_lock(&g_cfg_lock);
+    NSString *packId = [g_pack_id copy];
+    NSString *langMode = [g_lang_mode copy];
+    os_unfair_lock_unlock(&g_cfg_lock);
+    dispatch_async(g_asr_queue, ^{
+        BOOL needLid = [[langMode uppercaseString] isEqualToString:@"AUTO"];
+        if (quip_ensure_models_loaded_on_asr_queue(packId, needLid)) {
+            quip_schedule_hibernate_on_asr_queue();
+        }
+    });
+}
+
+void quip_bridge_hibernate_asr(void) {
+    if (!g_asr_queue) return;
+    dispatch_async(g_asr_queue, ^{
+        quip_hibernate_on_asr_queue();
+    });
+}
+
+int32_t quip_bridge_engine_status(uint8_t *buf, size_t cap) {
+    os_unfair_lock_lock(&g_cfg_lock);
+    NSString *packId = g_pack_id ?: @"en-es-it-pt";
+    os_unfair_lock_unlock(&g_cfg_lock);
+
+    NSFileManager *fm = [NSFileManager defaultManager];
+    BOOL packReady = NO;
+    if (g_models_dir) {
+        NSString *p = [g_models_dir stringByAppendingPathComponent:[NSString stringWithFormat:@"%@.tzf", packId]];
+        NSDictionary *a = [fm attributesOfItemAtPath:p error:nil];
+        packReady = (a && [a fileSize] > 1000000);
+    }
+
+    os_unfair_lock_lock(&g_status_lock);
+    NSString *stName = [g_engine_state_name copy] ?: @"standby";
+    NSString *langsSnap = [g_supported_langs copy] ?: @"";
+    NSString *errSnap = [g_engine_error copy] ?: @"";
+    BOOL hasVad = g_has_vad;
+    BOOL hasLid = g_has_lid;
+    BOOL hasPara = g_has_para;
+    os_unfair_lock_unlock(&g_status_lock);
+
+    NSString *json = [NSString stringWithFormat:
+        @"{\"state\":\"%@\",\"pack\":\"%@\",\"pack_ready\":%@,\"ram_mb\":%.1f,\"version\":%u,\"langs\":\"%@\",\"has_vad\":%@,\"has_lid\":%@,\"has_para\":%@,\"error\":\"%@\"}",
+        quip_json_escape(stName),
+        quip_json_escape(packId),
+        packReady ? @"true" : @"false",
+        quip_process_rss_mb(),
+        tinyasr_version(),
+        quip_json_escape(langsSnap),
+        hasVad ? @"true" : @"false",
+        hasLid ? @"true" : @"false",
+        hasPara ? @"true" : @"false",
+        quip_json_escape(errSnap)];
+    return quip_copy_nsstring(json, buf, cap);
+}
+
+int32_t quip_bridge_unpack_bundled_models(void) {
+    if (!g_asr_queue) return quip_unpack_bundled_models_sync() ? 1 : 0;
+    __block BOOL ok = NO;
+    dispatch_sync(g_asr_queue, ^{
+        ok = quip_unpack_bundled_models_sync();
+    });
+    return ok ? 1 : 0;
+}
+
+void quip_bridge_download_pack(const uint8_t *pack_id, size_t pack_id_len,
+                               const uint8_t *url, size_t url_len) {
+    NSString *packId = quip_nsstring(pack_id, pack_id_len);
+    NSString *urlStr = quip_nsstring(url, url_len);
+    NSURL *nsUrl = [NSURL URLWithString:urlStr];
+    if (!nsUrl || packId.length == 0 || !g_models_dir) return;
+
+    quip_push_event(QUIP_EV_MODEL_DOWNLOAD, [NSString stringWithFormat:@"{\"pack\":\"%@\",\"status\":\"downloading\"}", quip_json_escape(packId)]);
+    NSURLSessionDownloadTask *task = [[NSURLSession sharedSession] downloadTaskWithURL:nsUrl completionHandler:^(NSURL *location, NSURLResponse *response, NSError *error) {
+        (void)response;
+        if (error || !location) {
+            quip_push_event(QUIP_EV_MODEL_DOWNLOAD, [NSString stringWithFormat:@"{\"pack\":\"%@\",\"status\":\"error\"}", quip_json_escape(packId)]);
+            return;
+        }
+        NSString *dst = [g_models_dir stringByAppendingPathComponent:[NSString stringWithFormat:@"%@.tzf", packId]];
+        BOOL ok = quip_gunzip_file(location.path, dst);
+        quip_push_event(QUIP_EV_MODEL_DOWNLOAD, [NSString stringWithFormat:@"{\"pack\":\"%@\",\"status\":\"%@\"}", quip_json_escape(packId), ok ? @"done" : @"error"]);
+    }];
+    [task resume];
+}
+
+void quip_bridge_begin_capture(void) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        quip_start_audio_capture_internal();
+    });
+}
+
+void quip_bridge_finish_capture(void) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        quip_finish_capture_internal();
+    });
+}
+
+void quip_bridge_cancel_capture(void) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        quip_cancel_capture_internal();
+    });
+}
+
+int32_t quip_bridge_get_live_preview(uint8_t *buf, size_t cap) {
+    os_unfair_lock_lock(&g_wave_lock);
+    NSString *p = g_live_preview ?: @"";
+    os_unfair_lock_unlock(&g_wave_lock);
+    return quip_copy_nsstring(p, buf, cap);
+}
+
+uint64_t quip_bridge_deliver_text(const uint8_t *text, size_t text_len,
+                                  int32_t auto_watch_corrections,
+                                  uint8_t *out_app, size_t out_app_cap) {
+    NSString *str = quip_nsstring(text, text_len);
+    NSPasteboard *pb = [NSPasteboard generalPasteboard];
+    [pb clearContents];
+    [pb setString:str forType:NSPasteboardTypeString];
+
+    // Wait for any in-flight AXUIElement snapshot on g_aux_queue before reading focus state.
+    if (g_aux_queue) {
+        dispatch_sync(g_aux_queue, ^{});
+    }
+
+    os_unfair_lock_lock(&g_focus_lock);
+    AXUIElementRef elem = g_focus_elem ? (AXUIElementRef)CFRetain(g_focus_elem) : NULL;
+    BOOL editable = g_focus_editable;
+    NSString *appName = [g_focus_app_name copy] ?: @"";
+    NSString *bundleId = [g_focus_bundle_id copy] ?: @"";
+    NSString *prefix = [g_focus_prefix copy] ?: @"";
+    NSString *suffix = [g_focus_suffix copy] ?: @"";
+    os_unfair_lock_unlock(&g_focus_lock);
+
+    // Don't paste back into Quip itself unless a text input inside Quip is focused.
+    NSString *selfBundle = [[NSBundle mainBundle] bundleIdentifier] ?: @"";
+    BOOL canPaste = editable && AXIsProcessTrusted() && str.length > 0 &&
+        !(selfBundle.length > 0 && [bundleId isEqualToString:selfBundle] && !editable);
+
+    uint32_t mode = QUIP_DELIVER_CLIPBOARD;
+    if (canPaste) {
+        CGEventSourceRef src = CGEventSourceCreate(kCGEventSourceStateHIDSystemState);
+        CGEventRef down = CGEventCreateKeyboardEvent(src, (CGKeyCode)kVK_ANSI_V, true);
+        CGEventRef up   = CGEventCreateKeyboardEvent(src, (CGKeyCode)kVK_ANSI_V, false);
+        CGEventSetFlags(down, kCGEventFlagMaskCommand);
+        CGEventSetFlags(up, kCGEventFlagMaskCommand);
+        CGEventPost(kCGHIDEventTap, down);
+        CGEventPost(kCGHIDEventTap, up);
+        CFRelease(down);
+        CFRelease(up);
+        if (src) CFRelease(src);
+        mode = QUIP_DELIVER_PASTED;
+
+        if (auto_watch_corrections && elem) {
+            quip_begin_correction_watch(elem, bundleId, prefix, suffix, str);
+        }
+    }
+
+    if (elem) CFRelease(elem);
+
+    os_unfair_lock_lock(&g_cfg_lock);
+    int32_t soundCues = g_sound_cues;
+    os_unfair_lock_unlock(&g_cfg_lock);
+    if (soundCues) quip_bridge_play_cue(1);
+
+    uint32_t appLen = (uint32_t)quip_copy_nsstring(appName.length > 0 ? appName : @"Area de transferencia", out_app, out_app_cap);
+    return ((uint64_t)mode << 32) | (uint64_t)appLen;
+}
+
+void quip_bridge_copy_clipboard(const uint8_t *text, size_t text_len) {
+    NSString *str = quip_nsstring(text, text_len);
+    NSPasteboard *pb = [NSPasteboard generalPasteboard];
+    [pb clearContents];
+    [pb setString:str forType:NSPasteboardTypeString];
+}
+
+void quip_bridge_set_tray_state(int32_t state) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (!g_status_item || !g_status_item.button) return;
+        NSImage *img = g_tray_img_idle;
+        if (state == 1 && g_tray_img_rec) img = g_tray_img_rec;
+        else if (state == 2 && g_tray_img_busy) img = g_tray_img_busy;
+        if (!img) {
+            NSString *sym = (state == 1) ? @"waveform.circle.fill" : ((state == 2) ? @"ellipsis.circle" : @"waveform");
+            img = [NSImage imageWithSystemSymbolName:sym accessibilityDescription:@"Quip"];
+            [img setTemplate:YES];
+        }
+        if (img) g_status_item.button.image = img;
+    });
+}
+
+void quip_bridge_reveal_path(const uint8_t *path, size_t path_len) {
+    NSString *p = quip_nsstring(path, path_len);
+    if (p.length == 0) return;
+    NSURL *url = [NSURL fileURLWithPath:p];
+    [[NSWorkspace sharedWorkspace] activateFileViewerSelectingURLs:@[url]];
+}
+
+void quip_bridge_activate_app(void) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [NSApp activateIgnoringOtherApps:YES];
+    });
+}
+
+void quip_bridge_play_cue(int32_t kind) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        NSSound *snd = (kind == 0) ? g_snd_start : ((kind == 1) ? g_snd_done : g_snd_cancel);
+        if (!snd) {
+            NSString *name = (kind == 1) ? @"Pop" : ((kind == 2) ? @"Basso" : @"Tink");
+            snd = [NSSound soundNamed:name];
+        }
+        if (snd) {
+            [snd stop];
+            snd.volume = 0.25f;
+            [snd play];
+        }
+    });
+}
+
+int32_t quip_bridge_get_home_dir(uint8_t *buf, size_t cap) {
+    return quip_copy_nsstring(NSHomeDirectory(), buf, cap);
+}
+
+int64_t quip_bridge_now_ms(void) {
+    return quip_wall_ms();
+}
+
+int32_t quip_bridge_get_focused_context(uint8_t *buf, size_t cap) {
+    os_unfair_lock_lock(&g_focus_lock);
+    NSString *prefix = g_focus_prefix.length > 240
+        ? [g_focus_prefix substringFromIndex:g_focus_prefix.length - 240]
+        : (g_focus_prefix ?: @"");
+    NSString *bundle = g_focus_bundle_id ?: @"";
+    os_unfair_lock_unlock(&g_focus_lock);
+    NSString *json = [NSString stringWithFormat:@"{\"prefix\":\"%@\",\"bundle\":\"%@\"}",
+        quip_json_escape(prefix), quip_json_escape(bundle)];
+    return quip_copy_nsstring(json, buf, cap);
+}
+
+void quip_bridge_overlay_origin(float w, float h, float *xy_out, size_t xy_cap) {
+    (void)h;
+    if (!xy_out || xy_cap < 2) return;
+    NSScreen *target = [NSScreen mainScreen];
+    NSArray<NSScreen *> *screens = [NSScreen screens];
+    if (screens.count > 0) {
+        NSPoint mouse = [NSEvent mouseLocation];
+        for (NSScreen *scr in screens) {
+            if (NSPointInRect(mouse, scr.frame)) {
+                target = scr;
+                break;
+            }
+        }
+        if (!target) target = screens[0];
+    }
+    if (target) {
+        NSRect vf = target.visibleFrame;
+        xy_out[0] = (float)(vf.origin.x + (vf.size.width - (CGFloat)w) * 0.5);
+        xy_out[1] = (float)(vf.origin.y + 18.0);
+        return;
+    }
+    // Fallback before NSApp initializes NSScreen: query CoreGraphics main display bounds directly!
+    CGRect bounds = CGDisplayBounds(CGMainDisplayID());
+    if (bounds.size.width > 0.0) {
+        xy_out[0] = (float)((bounds.size.width - (CGFloat)w) * 0.5);
+        xy_out[1] = 74.0f;
+    } else {
+        xy_out[0] = 660.0f;
+        xy_out[1] = 74.0f;
+    }
+}
+
+void quip_bridge_relaunch_app(void) {
+    NSString *bundlePath = [[NSBundle mainBundle] bundlePath];
+    if (!bundlePath || ![bundlePath hasSuffix:@".app"]) {
+        bundlePath = @"dist/Quip.app";
+    }
+    quip_log("relaunching %s now", bundlePath.UTF8String);
+    NSString *cmd = [NSString stringWithFormat:@"sleep 0.25 && open -n \"%@\"", bundlePath];
+    NSTask *task = [[NSTask alloc] init];
+    task.executableURL = [NSURL fileURLWithPath:@"/bin/sh"];
+    task.arguments = @[@"-c", cmd];
+    [task launchAndReturnError:nil];
+    if (g_status_item) {
+        [[NSStatusBar systemStatusBar] removeStatusItem:g_status_item];
+        g_status_item = nil;
+    }
+    _exit(0);
+}
+
+void quip_bridge_trim_memory(void) {
+    // Wait briefly so any just-closed Metal window/IOSurface finishes releasing, then purge malloc magazines.
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 180 * NSEC_PER_MSEC), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        quip_trim_malloc_zones();
+        quip_log("memory trimmed (footprint=%.1fMB)", quip_process_rss_mb());
+    });
+}
