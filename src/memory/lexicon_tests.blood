@@ -77,3 +77,23 @@ test "compound split rescue heals split brand terms" {
     let fixed = apply_preferred_spelling("subi o servidor fast api agora", snap, "")
     assert fixed == "subi o servidor FastAPI agora"
 }
+
+test "accent-tolerant matching and PT-BR proper name phonetic learning" {
+    let snap = LexiconSnapshot {}
+    let n = record_automatic_corrections(
+        mut snap,
+        "subir o projeto no emansecia agora",
+        "subir o projeto no Emansecio agora",
+        "",
+        3000i64,
+    )
+    assert n == 1u64
+    assert snap.auto_corrections.len() == 1u64
+    assert snap.auto_corrections[0u64].right_phrase == "Emansecio"
+
+    // Accent variation ("Clóde") matches saved alias ("clode = Claude")
+    let ok = upsert_saved(mut snap, "Claude", "clode", 3100i64)
+    assert ok
+    let fixed = apply_preferred_spelling("testando o Clóde no emansecia", snap, "projeto")
+    assert fixed == "testando o Claude no Emansecio"
+}

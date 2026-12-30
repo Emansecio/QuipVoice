@@ -280,10 +280,11 @@ pub fn extract_tokens(text: str) -> Vec<str> {
     move out
 }
 
-/// PT-BR + EN phonetic key matching HexDroid's PersonalLexiconLogic.phoneticKey.
+/// PT-BR + EN phonetic key matching HexDroid's PersonalLexiconLogic.phoneticKey (enhanced for PT-BR sibilants/digraphs).
 pub fn phonetic_key(folded: str) -> str {
     if folded.is_empty() { return "" }
     let s = folded
+        .replace("tion", "x")
         .replace("ph", "f")
         .replace("qu", "k")
         .replace("ck", "k")
@@ -291,6 +292,15 @@ pub fn phonetic_key(folded: str) -> str {
         .replace("sh", "x")
         .replace("lh", "l")
         .replace("nh", "n")
+        .replace("ss", "s")
+        .replace("sc", "s")
+        .replace("xc", "s")
+        .replace("ce", "se")
+        .replace("ci", "si")
+        .replace("ge", "je")
+        .replace("gi", "ji")
+        .replace("gue", "ge")
+        .replace("gui", "gi")
         .replace("au", "o")
         .replace("ou", "o")
         .replace("ai", "e")

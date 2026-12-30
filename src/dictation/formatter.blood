@@ -52,15 +52,178 @@ pub fn detect_cap_context(prefix_before_cursor: str) -> CapContext {
     .SentenceStart
 }
 
+priv fn is_pure_hesitation_token(word_raw: str) -> bool {
+    let lo = quip_voice.memory.to_lower(word_raw)
+    // Never strip real PT-BR/EN words like "um", "é", "a", "ah", "uhum".
+    if lo == "um" || lo == "é" || lo == "e" || lo == "a" || lo == "ah" || lo == "o" || lo == "em" || lo == "uhum" {
+        return false
+    }
+    match lo {
+        "hm" | "hmm" | "hmmm" | "hmmmm"
+        | "hum" | "humm" | "hummm"
+        | "uh" | "uhh" | "uhhh"
+        | "uhm" | "uhmm" | "uhmmm"
+        | "umm" | "ummm" | "ummmm"
+        | "erm" | "errm" | "err" | "errr"
+        | "mmm" | "mmmm"
+        | "ãh" | "ãhh" | "ãhn" | "ãhnn" | "ahn" | "ahnn" | "aãh"
+        | "ãã" | "ããã" | "ãããã"
+        | "éé" | "ééé" | "éééé"
+        | "éh" | "éhh" | "eh" | "ehh" | "ehhh" | "ehm" | "eem" => true,
+        _ => false,
+    }
+}
+
+priv fn is_stutter_dedup_word(lo: str) -> bool {
+    match lo {
+        "o" | "a" | "os" | "as" | "um" | "uma" | "de" | "do" | "da" | "dos" | "das"
+        | "no" | "na" | "nos" | "nas" | "em" | "por" | "para" | "pra" | "com"
+        | "que" | "eu" | "se" | "me" | "te" | "é" | "e" | "ou" | "mas"
+        | "the" | "to" | "of" | "in" | "and" | "is" | "a" | "an" | "i" | "we" | "it" => true,
+        _ => false,
+    }
+}
+
+priv fn is_hesitation_attach_punct(cp: u32) -> bool {
+    cp == 44u32 || cp == 59u32 || cp == 45u32 || cp == 0x2026u32
+}
+
+/// Token-aware PT-BR + EN hesitation and immediate function-word stutter cleanup.
 pub fn apply_filler_cleanup(raw: str) -> str {
     let trimmed = raw.trim()
     if trimmed.is_empty() { return "" }
-    let cleaned = trimmed
-        .replace(" ééé ", " ")
-        .replace(" ããã ", " ")
-        .replace(" hmmm ", " ")
-        .replace(" uhm ", " ")
-    quip_voice.memory.normalize_spaces(cleaned)
+
+    let spans = quip_voice.memory.extract_word_spans(trimmed)
+    if spans.is_empty() { return trimmed.clone() }
+
+    let remove: Vec<bool> = Vec.with_capacity(spans.len())
+    let i: u64 = 0u64
+    let prev_kept_lo = ""
+    let prev_kept_end: u64 = 0u64
+    let any_removed = false
+
+    while i < spans.len() {
+        let sp = spans[i]
+        let lo = quip_voice.memory.to_lower(sp.text)
+        let drop = false
+        if is_pure_hesitation_token(sp.text) {
+            drop = true
+        } else if !prev_kept_lo.is_empty() && lo == prev_kept_lo && is_stutter_dedup_word(lo) {
+            // Drop immediate duplicate short function word only if separated strictly by spaces.
+            let gap = trimmed[prev_kept_end..sp.start]
+            let only_sp = !gap.is_empty()
+            for cp in gap.chars() {
+                if !quip_voice.memory.is_whitespace_cp(cp) {
+                    only_sp = false
+                    break
+                }
+            }
+            if only_sp {
+                drop = true
+            }
+        }
+        if drop {
+            any_removed = true
+        } else {
+            prev_kept_lo = move lo
+            prev_kept_end = sp.end
+        }
+        remove.push(drop)
+        i += 1u64
+    }
+
+    if !any_removed {
+        return quip_voice.memory.normalize_spaces(trimmed)
+    }
+
+    let out = std.bytes.Bytes.with_capacity(trimmed.len())
+    let cursor: u64 = 0u64
+    let k: u64 = 0u64
+    let had_kept_before = false
+    while k < spans.len() {
+        let sp = spans[k]
+        if remove[k] {
+            // Keep punctuation before the removed filler only if it's sentence-ending; drop orphan comma before ", uhm,"
+            let gap_before = trimmed[cursor..sp.start]
+            let next_start = if k + 1u64 < spans.len() { spans[k + 1u64].start } else { trimmed.len() }
+            let gap_after = trimmed[sp.end..next_start]
+
+            // Check if gap_after begins with comma/ellipsis attached to the hesitation ("Hmm, " / "Ééé... ")
+            let skip_after: u64 = 0u64
+            let ga_pos: u64 = 0u64
+            while ga_pos < gap_after.len() {
+                let dec = std.text.decode_char(gap_after, ga_pos)
+                if is_hesitation_attach_punct(dec.c) || dec.c == 46u32 {
+                    // Only eat "." if part of "..." (3 dots) or followed by another word when filler is standalone
+                    if dec.c == 46u32 {
+                        if ga_pos + 2u64 < gap_after.len()
+                            && gap_after.byte(ga_pos + 1u64) == 46u8
+                            && gap_after.byte(ga_pos + 2u64) == 46u8
+                        {
+                            ga_pos += 3u64
+                            skip_after = ga_pos
+                            continue
+                        }
+                        // Preserve single period at end of sentence ("Beleza, hmmm." -> "Beleza.")
+                        break
+                    }
+                    ga_pos += dec.len
+                    skip_after = ga_pos
+                } else if quip_voice.memory.is_whitespace_cp(dec.c) {
+                    ga_pos += dec.len
+                    if skip_after > 0u64 { skip_after = ga_pos }
+                } else {
+                    break
+                }
+            }
+
+            // If we had text before and gap_before ended with "," while gap_after also had ",", drop the comma before too (", uhm, ").
+            let trimmed_before = gap_before
+            if had_kept_before && skip_after > 0u64 {
+                let tb = gap_before.trim()
+                if tb == "," || tb == ";" {
+                    trimmed_before = " "
+                }
+            } else if had_kept_before && k + 1u64 == spans.len() {
+                let tb = gap_before.trim()
+                if tb == "," || tb == ";" {
+                    trimmed_before = ""
+                }
+            } else if !had_kept_before {
+                trimmed_before = ""
+            }
+
+            out.push_str(trimmed_before)
+            if had_kept_before && skip_after > 0u64 {
+                out.push_byte(32u8)
+            }
+            cursor = sp.end + skip_after
+        } else {
+            out.push_str(trimmed[cursor..sp.end])
+            cursor = sp.end
+            had_kept_before = true
+        }
+        k += 1u64
+    }
+    if cursor < trimmed.len() {
+        out.push_str(trimmed[cursor..trimmed.len()])
+    }
+
+    let built = try { out.to_str()? } catch { std.Malformed { .. } => trimmed.clone() }
+    let norm = quip_voice.memory.normalize_spaces(built)
+        .replace(" ,", ",")
+        .replace(" .", ".")
+        .replace(" !", "!")
+        .replace(" ?", "?")
+        .replace(" ;", ";")
+        .replace(" :", ":")
+        .replace(",,", ",")
+    // Strip stray leading comma/semicolon left after removing an opening hesitation
+    let res = norm.trim()
+    if res.starts_with(",") || res.starts_with(";") {
+        res = res[1u64..res.len()].trim()
+    }
+    quip_voice.memory.normalize_spaces(res)
 }
 
 priv fn should_preserve_initial_cap(word: str, preserved_proper: Vec<str>) -> bool {

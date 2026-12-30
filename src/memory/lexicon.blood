@@ -80,6 +80,8 @@ priv struct TokenHunk {
 
 priv struct RewriteRule {
     pattern_tokens: Vec<str>
+    pattern_folded: Vec<str>
+    allow_accent_fold: bool
     pattern_len: u64
     replacement: str
     preserve_sentence_case: bool
@@ -566,7 +568,9 @@ pub fn extract_automatic_corrections(
 
         let sim = phonetic_similarity(wrong_phrase, right_phrase)
         let is_fold_same = fold_for_comparison(wrong_phrase) == fold_for_comparison(right_phrase)
-        if !is_fold_same && sim < 0.52 { continue }
+        // Allow short tech acronyms/proper terms (e.g. "hub -> HUD", "emansecia -> Emansecio") at 0.50+.
+        let min_sim = if has_any_upper(right_phrase) { 0.50 } else { 0.52 }
+        if !is_fold_same && sim < min_sim { continue }
 
         let hints = collect_context_hints(
             edit_tokens,
@@ -992,6 +996,14 @@ priv fn apply_compound_split_rescue(text: str, snap: LexiconSnapshot) -> str {
     try { out.to_str()? } catch { std.Malformed { .. } => text.clone() }
 }
 
+priv fn fold_token_list(tokens: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(tokens.len())
+    for t in tokens {
+        out.push(fold_for_comparison(t))
+    }
+    move out
+}
+
 priv fn build_rewrite_rules(snap: LexiconSnapshot) -> Vec<RewriteRule> {
     let rules: Vec<RewriteRule> = []
     let seen: Vec<str> = []
@@ -1006,9 +1018,13 @@ priv fn build_rewrite_rules(snap: LexiconSnapshot) -> Vec<RewriteRule> {
                 seen.push(move ak)
                 let toks = extract_tokens(to_lower(alias))
                 if !toks.is_empty() {
+                    let folded = fold_token_list(toks)
+                    let allow_fold = fold_for_comparison(alias) != fold_for_comparison(term)
                     rules.push(RewriteRule {
                         pattern_len: toks.len(),
                         pattern_tokens: move toks,
+                        pattern_folded: move folded,
+                        allow_accent_fold: allow_fold,
                         replacement: term.clone(),
                         preserve_sentence_case: !has_any_upper(term),
                         requires_context: false,
@@ -1022,9 +1038,12 @@ priv fn build_rewrite_rules(snap: LexiconSnapshot) -> Vec<RewriteRule> {
             seen.push(move tk)
             let toks = extract_tokens(to_lower(term))
             if !toks.is_empty() {
+                let folded = fold_token_list(toks)
                 rules.push(RewriteRule {
                     pattern_len: toks.len(),
                     pattern_tokens: move toks,
+                    pattern_folded: move folded,
+                    allow_accent_fold: false,
                     replacement: term.clone(),
                     preserve_sentence_case: !has_any_upper(term),
                     requires_context: false,
@@ -1043,6 +1062,8 @@ priv fn build_rewrite_rules(snap: LexiconSnapshot) -> Vec<RewriteRule> {
         seen.push(move wk)
         let toks = extract_tokens(to_lower(wrong))
         if toks.is_empty() { continue }
+        let folded_toks = fold_token_list(toks)
+        let allow_fold = fold_for_comparison(wrong) != fold_for_comparison(right)
         let folded_hints: Vec<str> = []
         for h in r.context_hints {
             let fh = fold_for_comparison(h)
@@ -1051,6 +1072,8 @@ priv fn build_rewrite_rules(snap: LexiconSnapshot) -> Vec<RewriteRule> {
         rules.push(RewriteRule {
             pattern_len: toks.len(),
             pattern_tokens: move toks,
+            pattern_folded: move folded_toks,
+            allow_accent_fold: allow_fold,
             replacement: right.clone(),
             preserve_sentence_case: !has_any_upper(right),
             requires_context: r.requires_context && r.hits < 2u64,
@@ -1063,10 +1086,10 @@ priv fn build_rewrite_rules(snap: LexiconSnapshot) -> Vec<RewriteRule> {
     while i < rules.len() {
         let j = i
         while j > 0u64 && rules[j].pattern_len > rules[j - 1u64].pattern_len {
-            let a = rules[j - 1u64].pattern_len
-            let _ = a
             let tmp = RewriteRule {
                 pattern_tokens: rules[j].pattern_tokens.clone(),
+                pattern_folded: rules[j].pattern_folded.clone(),
+                allow_accent_fold: rules[j].allow_accent_fold,
                 pattern_len: rules[j].pattern_len,
                 replacement: rules[j].replacement.clone(),
                 preserve_sentence_case: rules[j].preserve_sentence_case,
@@ -1075,6 +1098,8 @@ priv fn build_rewrite_rules(snap: LexiconSnapshot) -> Vec<RewriteRule> {
             }
             let prev_r = RewriteRule {
                 pattern_tokens: rules[j - 1u64].pattern_tokens.clone(),
+                pattern_folded: rules[j - 1u64].pattern_folded.clone(),
+                allow_accent_fold: rules[j - 1u64].allow_accent_fold,
                 pattern_len: rules[j - 1u64].pattern_len,
                 replacement: rules[j - 1u64].replacement.clone(),
                 preserve_sentence_case: rules[j - 1u64].preserve_sentence_case,
@@ -1128,8 +1153,10 @@ pub fn apply_preferred_spelling(text: str, snap: LexiconSnapshot, surrounding_co
     if spans.is_empty() { return move step1 }
 
     let lowered_spans: Vec<str> = Vec.with_capacity(spans.len())
+    let folded_spans: Vec<str> = Vec.with_capacity(spans.len())
     for sp in spans {
         lowered_spans.push(to_lower(sp.text))
+        folded_spans.push(fold_for_comparison(sp.text))
     }
 
     let out = std.bytes.Bytes.with_capacity(step1.len() + 32u64)
@@ -1158,7 +1185,9 @@ pub fn apply_preferred_spelling(text: str, snap: LexiconSnapshot, surrounding_co
             let ok = true
             let k: u64 = 0u64
             while k < rule.pattern_len {
-                if lowered_spans[i + k] != rule.pattern_tokens[k] {
+                let tok_ok = lowered_spans[i + k] == rule.pattern_tokens[k]
+                    || (rule.allow_accent_fold && folded_spans[i + k] == rule.pattern_folded[k])
+                if !tok_ok {
                     ok = false
                     break
                 }

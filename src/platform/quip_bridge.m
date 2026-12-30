@@ -471,6 +471,64 @@ static BOOL quip_ax_is_editable(AXUIElementRef elem, NSString *bundleId) {
     return NO;
 }
 
+static BOOL quip_ax_read_text_with_fallback(AXUIElementRef elem, NSString **outStr, CFRange *outWindowRange) {
+    if (!elem) return NO;
+    if (outWindowRange) *outWindowRange = CFRangeMake(0, 0);
+    // Fast path: direct kAXValueAttribute (native NSTextField/NSTextView/Notes/Messages/Safari fields)
+    NSString *val = nil;
+    if (quip_ax_read_string_attr(elem, kAXValueAttribute, &val) && val != nil) {
+        *outStr = val;
+        if (outWindowRange) *outWindowRange = CFRangeMake(0, (CFIndex)val.length);
+        return YES;
+    }
+    // Fallback for Chromium/Electron/WebKit editors (Cursor, VS Code, Chrome, Slack, Notion):
+    // query kAXNumberOfCharactersAttribute + kAXStringForRangeParameterizedAttribute around the caret.
+    CFTypeRef lenRef = NULL;
+    if (AXUIElementCopyAttributeValue(elem, kAXNumberOfCharactersAttribute, &lenRef) != kAXErrorSuccess || !lenRef) {
+        return NO;
+    }
+    NSInteger totalChars = 0;
+    if (CFGetTypeID(lenRef) == CFNumberGetTypeID()) {
+        CFNumberGetValue((CFNumberRef)lenRef, kCFNumberNSIntegerType, &totalChars);
+    }
+    CFRelease(lenRef);
+    if (totalChars <= 0) {
+        *outStr = @"";
+        return YES;
+    }
+    NSInteger start = 0;
+    NSInteger take = totalChars;
+    if (totalChars > 2400) {
+        // Center a 2400-char window around the caret (or tail if caret range unavailable).
+        NSInteger caret = totalChars;
+        CFTypeRef rangeRef = NULL;
+        if (AXUIElementCopyAttributeValue(elem, kAXSelectedTextRangeAttribute, &rangeRef) == kAXErrorSuccess && rangeRef) {
+            CFRange sel = CFRangeMake(totalChars, 0);
+            if (AXValueGetValue((AXValueRef)rangeRef, kAXValueTypeCFRange, &sel) && sel.location >= 0) {
+                caret = (NSInteger)sel.location;
+            }
+            CFRelease(rangeRef);
+        }
+        start = caret > 1600 ? (caret - 1600) : 0;
+        take = (start + 2400 <= totalChars) ? 2400 : (totalChars - start);
+    }
+    CFRange reqRange = CFRangeMake((CFIndex)start, (CFIndex)take);
+    AXValueRef axRange = AXValueCreate(kAXValueTypeCFRange, &reqRange);
+    if (!axRange) return NO;
+    CFTypeRef strRef = NULL;
+    AXError err = AXUIElementCopyParameterizedAttributeValue(elem, kAXStringForRangeParameterizedAttribute, axRange, &strRef);
+    CFRelease(axRange);
+    if (err != kAXErrorSuccess || !strRef) return NO;
+    BOOL ok = NO;
+    if (CFGetTypeID(strRef) == CFStringGetTypeID()) {
+        *outStr = [(__bridge NSString *)strRef copy];
+        if (outWindowRange) *outWindowRange = reqRange;
+        ok = YES;
+    }
+    CFRelease(strRef);
+    return ok;
+}
+
 static void quip_snapshot_focused_field_bg(NSString *appName, NSString *bundleId) {
     AXUIElementRef focused = NULL;
     BOOL editable = NO;
@@ -485,16 +543,19 @@ static void quip_snapshot_focused_field_bg(NSString *appName, NSString *bundleId
             editable = quip_ax_is_editable(focused, bundleId);
             if (editable) {
                 NSString *fullText = nil;
-                if (quip_ax_read_string_attr(focused, kAXValueAttribute, &fullText) && fullText.length > 0) {
+                CFRange winRange = CFRangeMake(0, 0);
+                if (quip_ax_read_text_with_fallback(focused, &fullText, &winRange) && fullText.length > 0) {
                     CFTypeRef rangeRef = NULL;
-                    CFRange sel = CFRangeMake((CFIndex)fullText.length, 0);
+                    CFRange sel = CFRangeMake(winRange.location + (CFIndex)fullText.length, 0);
                     if (AXUIElementCopyAttributeValue(focused, kAXSelectedTextRangeAttribute, &rangeRef) == kAXErrorSuccess && rangeRef) {
                         AXValueGetValue((AXValueRef)rangeRef, kAXValueTypeCFRange, &sel);
                         CFRelease(rangeRef);
                     }
-                    NSUInteger loc = sel.location >= 0 ? (NSUInteger)sel.location : fullText.length;
+                    NSInteger relLoc = (NSInteger)sel.location - (NSInteger)winRange.location;
+                    if (relLoc < 0) relLoc = 0;
+                    if ((NSUInteger)relLoc > fullText.length) relLoc = (NSInteger)fullText.length;
+                    NSUInteger loc = (NSUInteger)relLoc;
                     NSUInteger len = sel.length >= 0 ? (NSUInteger)sel.length : 0;
-                    if (loc > fullText.length) loc = fullText.length;
                     NSUInteger end = (loc + len <= fullText.length) ? (loc + len) : fullText.length;
                     prefix = [fullText substringToIndex:loc];
                     suffix = [fullText substringFromIndex:end];
@@ -540,22 +601,85 @@ static NSString *quip_extract_edited_segment(NSString *fullText, NSString *prefi
     return [seg stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
 }
 
+// Extract a compact local window (±3 words) around the actual change between baseline and edited full text,
+// so edits inside long documents never overflow the 28-token LCS cap even if prefix/suffix shifted!
+static void quip_extract_local_diff_window(NSString *beforeText, NSString *afterText,
+                                           NSString **outOrigWin, NSString **outEditWin) {
+    NSUInteger lb = beforeText.length;
+    NSUInteger la = afterText.length;
+    NSUInteger minLen = lb < la ? lb : la;
+    NSUInteger p = 0;
+    while (p < minLen && [beforeText characterAtIndex:p] == [afterText characterAtIndex:p]) {
+        p++;
+    }
+    NSUInteger s = 0;
+    while (s < (minLen - p) &&
+           [beforeText characterAtIndex:(lb - 1 - s)] == [afterText characterAtIndex:(la - 1 - s)]) {
+        s++;
+    }
+    // Expand left by up to 3 whitespace boundaries
+    NSCharacterSet *ws = [NSCharacterSet whitespaceAndNewlineCharacterSet];
+    NSUInteger start = p;
+    int spaces = 0;
+    while (start > 0) {
+        unichar c = [beforeText characterAtIndex:(start - 1)];
+        if ([ws characterIsMember:c]) {
+            spaces++;
+            if (spaces > 3) break;
+        }
+        start--;
+    }
+    // Expand right in beforeText and afterText by up to 3 whitespace boundaries
+    NSUInteger endB = lb - s;
+    spaces = 0;
+    while (endB < lb) {
+        unichar c = [beforeText characterAtIndex:endB];
+        if ([ws characterIsMember:c]) {
+            spaces++;
+            if (spaces > 3) break;
+        }
+        endB++;
+    }
+    NSUInteger endA = la - s;
+    spaces = 0;
+    while (endA < la) {
+        unichar c = [afterText characterAtIndex:endA];
+        if ([ws characterIsMember:c]) {
+            spaces++;
+            if (spaces > 3) break;
+        }
+        endA++;
+    }
+    *outOrigWin = [[beforeText substringWithRange:NSMakeRange(start, endB - start)]
+        stringByTrimmingCharactersInSet:ws];
+    *outEditWin = [[afterText substringWithRange:NSMakeRange(start, endA - start)]
+        stringByTrimmingCharactersInSet:ws];
+}
+
 static void quip_commit_watch_if_edited(void) {
     if (!g_watch_injected || !g_watch_latest_text) return;
     if (g_watch_full_after_paste && [g_watch_latest_text isEqualToString:g_watch_full_after_paste]) {
         return;
     }
-    NSString *editedSeg = quip_extract_edited_segment(g_watch_latest_text, g_watch_prefix, g_watch_suffix);
-    NSString *origTrimmed = [g_watch_injected stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-    if (editedSeg.length > 0 && ![editedSeg isEqualToString:origTrimmed]) {
+    NSString *origWin = nil;
+    NSString *editWin = nil;
+    if (g_watch_full_after_paste && g_watch_full_after_paste.length > 0) {
+        quip_extract_local_diff_window(g_watch_full_after_paste, g_watch_latest_text, &origWin, &editWin);
+    } else {
+        origWin = [g_watch_injected stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        editWin = quip_extract_edited_segment(g_watch_latest_text, g_watch_prefix, g_watch_suffix);
+    }
+    if (origWin.length > 0 && editWin.length > 0 && ![editWin isEqualToString:origWin]) {
         NSString *prefixTail = g_watch_prefix.length > 160
             ? [g_watch_prefix substringFromIndex:g_watch_prefix.length - 160]
             : (g_watch_prefix ?: @"");
         NSString *json = [NSString stringWithFormat:
             @"{\"dictated\":\"%@\",\"edited\":\"%@\",\"prefix\":\"%@\"}",
-            quip_json_escape(origTrimmed),
-            quip_json_escape(editedSeg),
+            quip_json_escape(origWin),
+            quip_json_escape(editWin),
             quip_json_escape(prefixTail)];
+        quip_log("watch: observed post-paste edit (orig_len=%lu edit_len=%lu)",
+                 (unsigned long)origWin.length, (unsigned long)editWin.length);
         quip_push_event(QUIP_EV_CORRECTION_OBSERVED, json);
         g_watch_full_after_paste = [g_watch_latest_text copy];
     }
@@ -584,55 +708,80 @@ static void quip_stop_correction_watch_internal(BOOL commit_pending) {
 
 static void quip_begin_correction_watch(AXUIElementRef elem, NSString *bundleId,
                                         NSString *prefix, NSString *suffix, NSString *injectedText) {
-    dispatch_async(dispatch_get_main_queue(), ^{
-        quip_stop_correction_watch_internal(YES);
-        if (!elem || injectedText.length == 0) return;
+    if (!elem || injectedText.length == 0 || !g_aux_queue) return;
+    AXUIElementRef retainedElem = (AXUIElementRef)CFRetain(elem);
+    NSString *bCopy = [bundleId copy] ?: @"";
+    NSString *pCopy = [prefix copy] ?: @"";
+    NSString *sCopy = [suffix copy] ?: @"";
+    NSString *injCopy = [injectedText copy];
+    NSString *injTrim = [injCopy stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    NSString *injAnchor = injTrim.length > 18 ? [injTrim substringToIndex:18] : injTrim;
+    NSString *prePasteFull = [pCopy stringByAppendingString:sCopy];
 
-        g_watch_elem = (AXUIElementRef)CFRetain(elem);
-        g_watch_bundle_id = [bundleId copy];
-        g_watch_prefix = [prefix copy] ?: @"";
-        g_watch_suffix = [suffix copy] ?: @"";
-        g_watch_injected = [injectedText copy];
+    // Run post-paste AX polling off the main thread on g_aux_queue so UI never stutters!
+    dispatch_async(g_aux_queue, ^{
+        quip_stop_correction_watch_internal(YES);
+
+        g_watch_elem = retainedElem; // takes ownership
+        g_watch_bundle_id = bCopy;
+        g_watch_prefix = pCopy;
+        g_watch_suffix = sCopy;
+        g_watch_injected = injCopy;
         g_watch_full_after_paste = nil;
         g_watch_latest_text = nil;
         g_watch_captured_paste_baseline = NO;
         g_watch_start_sec = quip_monotonic_sec();
         g_watch_last_change_sec = g_watch_start_sec;
+        __block int consecutiveReadFails = 0;
 
-        dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
-        dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, 250 * NSEC_PER_MSEC), 550 * NSEC_PER_MSEC, 100 * NSEC_PER_MSEC);
+        dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, g_aux_queue);
+        dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, 180 * NSEC_PER_MSEC), 450 * NSEC_PER_MSEC, 80 * NSEC_PER_MSEC);
         dispatch_source_set_event_handler(timer, ^{
-            double now = quip_monotonic_sec();
-            if (now - g_watch_start_sec >= 20.0) {
-                quip_stop_correction_watch_internal(YES);
-                return;
-            }
-            NSString *curBundle = [NSWorkspace sharedWorkspace].frontmostApplication.bundleIdentifier ?: @"";
-            if (g_watch_bundle_id.length > 0 && ![curBundle isEqualToString:g_watch_bundle_id]) {
-                quip_stop_correction_watch_internal(YES);
-                return;
-            }
-            NSString *curVal = nil;
-            if (!quip_ax_read_string_attr(g_watch_elem, kAXValueAttribute, &curVal)) {
-                quip_stop_correction_watch_internal(YES);
-                return;
-            }
-            if (!g_watch_captured_paste_baseline) {
-                g_watch_captured_paste_baseline = YES;
-                g_watch_full_after_paste = [curVal copy];
-                g_watch_latest_text = [curVal copy];
-                return;
-            }
-            // If field became empty (e.g., user pressed Send), commit last observed edit and stop.
-            if ([curVal stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]].length == 0) {
-                quip_stop_correction_watch_internal(YES);
-                return;
-            }
-            if (![curVal isEqualToString:g_watch_latest_text]) {
-                g_watch_latest_text = [curVal copy];
-                g_watch_last_change_sec = now;
-            } else if (g_watch_full_after_paste && ![curVal isEqualToString:g_watch_full_after_paste] && (now - g_watch_last_change_sec >= 1.6)) {
-                quip_commit_watch_if_edited();
+            @autoreleasepool {
+                double now = quip_monotonic_sec();
+                if (now - g_watch_start_sec >= 20.0) {
+                    quip_stop_correction_watch_internal(YES);
+                    return;
+                }
+                NSString *curBundle = [NSWorkspace sharedWorkspace].frontmostApplication.bundleIdentifier ?: @"";
+                if (g_watch_bundle_id.length > 0 && ![curBundle isEqualToString:g_watch_bundle_id]) {
+                    quip_stop_correction_watch_internal(YES);
+                    return;
+                }
+                NSString *curVal = nil;
+                if (!quip_ax_read_text_with_fallback(g_watch_elem, &curVal, NULL)) {
+                    consecutiveReadFails++;
+                    if (consecutiveReadFails >= 3) {
+                        quip_log("watch: AX text unreadable for %s (stopped)", g_watch_bundle_id.UTF8String);
+                        quip_stop_correction_watch_internal(YES);
+                    }
+                    return;
+                }
+                consecutiveReadFails = 0;
+                if (!g_watch_captured_paste_baseline) {
+                    // Wait up to 1.5s for Cmd+V to land before locking baseline so we never snapshot pre-paste text!
+                    BOOL pasteLanded = (injAnchor.length > 0 && [curVal containsString:injAnchor])
+                        || (curVal.length > prePasteFull.length);
+                    if (!pasteLanded && (now - g_watch_start_sec) < 1.5) {
+                        return;
+                    }
+                    g_watch_captured_paste_baseline = YES;
+                    g_watch_full_after_paste = [curVal copy];
+                    g_watch_latest_text = [curVal copy];
+                    g_watch_last_change_sec = now;
+                    return;
+                }
+                // If field became empty (e.g., user pressed Send), commit last observed edit and stop.
+                if ([curVal stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]].length == 0) {
+                    quip_stop_correction_watch_internal(YES);
+                    return;
+                }
+                if (![curVal isEqualToString:g_watch_latest_text]) {
+                    g_watch_latest_text = [curVal copy];
+                    g_watch_last_change_sec = now;
+                } else if (g_watch_full_after_paste && ![curVal isEqualToString:g_watch_full_after_paste] && (now - g_watch_last_change_sec >= 1.4)) {
+                    quip_commit_watch_if_edited();
+                }
             }
         });
         g_watch_timer = timer;
@@ -933,9 +1082,21 @@ static void quip_apply_bias_to_session(void) {
     NSString *desc = g_bias_desc;
     os_unfair_lock_unlock(&g_cfg_lock);
 
+    // Also blend live focused-field context (captured off-main-thread on g_aux_queue) with 0ms HUD cost!
+    os_unfair_lock_lock(&g_focus_lock);
+    NSString *livePrefix = g_focus_prefix.length > 200
+        ? [g_focus_prefix substringFromIndex:g_focus_prefix.length - 200]
+        : (g_focus_prefix ?: @"");
+    os_unfair_lock_unlock(&g_focus_lock);
+
+    NSString *mergedDesc = desc;
+    if (livePrefix.length > 0) {
+        mergedDesc = desc.length > 0 ? [NSString stringWithFormat:@"%@ %@", livePrefix, desc] : livePrefix;
+    }
+
     const char *ct = title.length > 0 ? title.UTF8String : NULL;
     const char *cc = caption.length > 0 ? caption.UTF8String : NULL;
-    const char *cd = desc.length > 0 ? desc.UTF8String : NULL;
+    const char *cd = mergedDesc.length > 0 ? mergedDesc.UTF8String : NULL;
     if (ct || cc || cd) {
         tinyasr_session_set_context(g_session, ct, cd, cc, 1.5f);
     }
@@ -1307,12 +1468,17 @@ static void quip_start_audio_capture_internal(void) {
         if (stillLive) quip_bridge_set_tray_state(1);
     });
 
-    // Run Accessibility AXUIElement IPC completely off the main thread so UI never stalls!
-    quip_snapshot_focused_field_async();
-    if (g_watch_timer) {
-        dispatch_async(dispatch_get_main_queue(), ^{
+    // Flush any active post-paste watcher + snapshot focused field cleanly on g_aux_queue (0ms main-thread stall!).
+    if (g_aux_queue) {
+        NSRunningApplication *front = [NSWorkspace sharedWorkspace].frontmostApplication;
+        NSString *appName = [front.localizedName copy] ?: @"";
+        NSString *bundleId = [front.bundleIdentifier copy] ?: @"";
+        dispatch_async(g_aux_queue, ^{
             quip_stop_correction_watch_internal(YES);
+            quip_snapshot_focused_field_bg(appName, bundleId);
         });
+    } else {
+        quip_snapshot_focused_field_async();
     }
 
     // Open / wake TinyASR session asynchronously on high-QoS queue.
@@ -1471,6 +1637,8 @@ static void quip_finish_capture_internal(void) {
                     quip_promote_lid_on_asr_queue();
                 }
                 if (g_session) {
+                    // Refresh live field-prefix context (captured on g_aux_queue) right before final beam=4 pass!
+                    quip_apply_bias_to_session();
                     double t0 = quip_monotonic_sec();
                     const char *ev = tinyasr_session_finish(g_session);
                     g_inference_sec += (quip_monotonic_sec() - t0);
@@ -1839,7 +2007,6 @@ void quip_bridge_shutdown(void) {
     if (!g_initialized) return;
     g_initialized = NO;
     quip_stop_audio_capture_internal();
-    quip_stop_correction_watch_internal(NO);
 
     if (g_event_tap) {
         CGEventTapEnable(g_event_tap, false);
@@ -1864,7 +2031,11 @@ void quip_bridge_shutdown(void) {
         g_status_item = nil;
     }
     if (g_aux_queue) {
-        dispatch_sync(g_aux_queue, ^{});
+        dispatch_sync(g_aux_queue, ^{
+            quip_stop_correction_watch_internal(NO);
+        });
+    } else {
+        quip_stop_correction_watch_internal(NO);
     }
     if (g_audio_queue) {
         dispatch_sync(g_audio_queue, ^{

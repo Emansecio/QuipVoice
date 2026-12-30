@@ -14,3 +14,18 @@ test "smart capitalization adapts to prefix and suffix" {
     let mid = format_for_delivery("rapido.", "falei ", "demais hoje", false, [])
     assert mid == "rapido "
 }
+
+test "filler cleanup strips PT-BR and EN hesitations and stutters without false positives" {
+    assert apply_filler_cleanup("Hmm, vamos testar isso.") == "vamos testar isso."
+    assert apply_filler_cleanup("Ééé... então vamos lá") == "então vamos lá"
+    assert apply_filler_cleanup("Eu, uhm, queria ver o resultado.") == "Eu queria ver o resultado."
+    assert apply_filler_cleanup("Beleza, hmmm.") == "Beleza."
+    assert apply_filler_cleanup("Eu eu acho que para para testar um um arquivo") == "Eu acho que para testar um arquivo"
+    // Must NEVER strip legitimate PT-BR words ("um", "é", "ah", "uhum") or emphatic adjectives.
+    assert apply_filler_cleanup("Isso é um teste muito muito bom.") == "Isso é um teste muito muito bom."
+    assert apply_filler_cleanup("Uhum, ah que legal.") == "Uhum, ah que legal."
+
+    // End-to-end delivery re-capitalizes cleanly after removing a leading hesitation.
+    let delivered = format_for_delivery("Hmm, vamos testar agora.", "", "", true, [])
+    assert delivered == "Vamos testar agora."
+}
