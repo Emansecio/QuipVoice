@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/images/logo.png" width="112" height="112" alt="Logo do Quip Voice" />
+  <img src="docs/images/logo.png" width="88" height="88" alt="Logo do Quip Voice" />
 </p>
 
 <h1 align="center">Quip Voice</h1>
@@ -12,10 +12,6 @@
   <a href="README.md">Read in English</a> &nbsp;·&nbsp; <strong>Português (BR)</strong>
 </p>
 
-<p align="center">
-  <img src="docs/images/hero-showcase.jpg" alt="Pílula flutuante do Quip Voice no macOS" width="100%" />
-</p>
-
 ---
 
 ## Sobre o projeto
@@ -24,10 +20,14 @@ Segure **Option esquerdo** em qualquer aplicativo do Mac, fale normalmente e sol
 
 O aplicativo foi escrito em **[Blood](https://github.com/anomalyco/blood)** com uma ponte nativa enxuta em Objective-C para Metal, CoreAudio e Acessibilidade no macOS. Inspirado em [Hex](https://github.com/anomalyco/hex) e [Handy](https://github.com/cjpais/Handy), herdando a base de ditado e memória do [HexDroid](https://github.com/Emansecio/HexDroid).
 
+<p align="center">
+  <img src="docs/images/overlay-pill.png" width="148" alt="Pílula flutuante transparente do Quip" />
+</p>
+
 ## Como funciona
 
 <p align="center">
-  <img src="docs/images/architecture-flow.jpg" alt="Pipeline de streaming offline do Quip Voice no Apple Silicon" width="100%" />
+  <img src="docs/images/architecture-flow.png" width="760" alt="Pipeline de streaming offline do Quip Voice no Apple Silicon" />
 </p>
 
 - **Segure Option esquerdo:** um `CGEventTap` global abre a pílula transparente de `118 × 30 pt` sem roubar foco.
@@ -39,7 +39,7 @@ O aplicativo foi escrito em **[Blood](https://github.com/anomalyco/blood)** com 
 ## Desempenho e memória
 
 <p align="center">
-  <img src="docs/images/performance-metrics.jpg" alt="Métricas reais de latência e RAM do Quip Voice no Apple Silicon" width="100%" />
+  <img src="docs/images/performance-metrics.png" width="680" alt="Métricas reais de latência e RAM do Quip Voice no Apple Silicon" />
 </p>
 
 - **~16 ms na abertura do áudio a quente** usando `AudioQueue` reutilizado (contra 2.424 ms no `AVAudioEngine` frio).
@@ -52,8 +52,9 @@ O aplicativo foi escrito em **[Blood](https://github.com/anomalyco/blood)** com 
 Visual escuro minimalista renderizado em Metal nativo pelo Blood, dividido em quatro telas diretas: **Configurações**, **Modelos**, **Histórico** e **Memória**.
 
 <p align="center">
-  <img src="docs/images/screen-settings.png" width="49%" alt="Tela de Configurações do Quip" />
-  <img src="docs/images/screen-models.png" width="49%" alt="Tela de Modelos do Quip" />
+  <img src="docs/images/screen-settings.png" width="46%" alt="Tela de Configurações do Quip" />
+  &nbsp;
+  <img src="docs/images/screen-models.png" width="46%" alt="Tela de Modelos do Quip" />
 </p>
 
 ## Estrutura de módulos

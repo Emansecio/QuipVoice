@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/images/logo.png" width="112" height="112" alt="Quip Voice Logo" />
+  <img src="docs/images/logo.png" width="88" height="88" alt="Quip Voice Logo" />
 </p>
 
 <h1 align="center">Quip Voice</h1>
@@ -12,10 +12,6 @@
   <strong>English</strong> &nbsp;·&nbsp; <a href="README.pt-BR.md">Ler em Português (BR)</a>
 </p>
 
-<p align="center">
-  <img src="docs/images/hero-showcase.jpg" alt="Quip Voice floating dictation pill on macOS" width="100%" />
-</p>
-
 ---
 
 ## Why Quip Voice
@@ -24,14 +20,18 @@ Hold **Left Option** anywhere on your Mac, speak naturally, and release. Quip tr
 
 Built in **[Blood](https://github.com/anomalyco/blood)** with a thin native Objective-C bridge for macOS Metal, CoreAudio, and Accessibility. Inspired by [Hex](https://github.com/anomalyco/hex), [Handy](https://github.com/cjpais/Handy), and ported from [HexDroid](https://github.com/Emansecio/HexDroid).
 
+<p align="center">
+  <img src="docs/images/overlay-pill.png" width="148" alt="Quip transparent floating dictation pill" />
+</p>
+
 ## How It Works
 
 <p align="center">
-  <img src="docs/images/architecture-flow.jpg" alt="Quip Voice offline Apple Silicon streaming pipeline" width="100%" />
+  <img src="docs/images/architecture-flow.png" width="760" alt="Quip Voice offline Apple Silicon streaming pipeline" />
 </p>
 
 - **Hold Left Option:** Global `CGEventTap` wakes the transparent `118 × 30 pt` floating pill without stealing focus.
-- **Zero-alloc capture:** Reused 16 kHz `AudioQueue` streams 16 ms chunks into a lock-free SPSC ring buffer.
+- **Zero-alloc capture:** Reused 16 kHz `AudioQueue` streams 16 ms chunks into a pre-allocated SPSC ring buffer.
 - **Local streaming ASR:** TinyASR runs on Apple Silicon P-cores via GCD with Silero VAD, TinyLID, and TinyPar.
 - **Continuous memory:** Editing a pasted word within 20 seconds teaches Quip automatically via phonetic diffing and feeds directly into TinyASR's BPE beam biasing.
 - **Instant delivery:** Pastes into the focused input or falls back to `Cmd+V` while saving every transcript to History.
@@ -39,7 +39,7 @@ Built in **[Blood](https://github.com/anomalyco/blood)** with a thin native Obje
 ## Performance & Footprint
 
 <p align="center">
-  <img src="docs/images/performance-metrics.jpg" alt="Quip Voice measured Apple Silicon performance metrics" width="100%" />
+  <img src="docs/images/performance-metrics.png" width="680" alt="Quip Voice measured Apple Silicon performance metrics" />
 </p>
 
 - **~16 ms warm audio start** using reused `AudioQueue` (down from 2,424 ms on cold `AVAudioEngine`).
@@ -52,8 +52,9 @@ Built in **[Blood](https://github.com/anomalyco/blood)** with a thin native Obje
 Clean dark interface built with Blood's native Metal renderer across four focused screens: **Settings**, **Models**, **History**, and **Memory**.
 
 <p align="center">
-  <img src="docs/images/screen-settings.png" width="49%" alt="Quip Settings" />
-  <img src="docs/images/screen-models.png" width="49%" alt="Quip Models" />
+  <img src="docs/images/screen-settings.png" width="46%" alt="Quip Settings" />
+  &nbsp;
+  <img src="docs/images/screen-models.png" width="46%" alt="Quip Models" />
 </p>
 
 ## Code Structure
