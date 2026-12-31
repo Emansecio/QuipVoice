@@ -10,11 +10,12 @@ priv fn resolve_assets_dir() -> str needs { std.sys.Fs } {
     "assets/models"
 }
 
-priv fn parse_cli_preview() -> (quip_voice.ui.Tab, bool, bool) needs { std.sys.Env } {
+priv fn parse_cli_preview() -> (quip_voice.ui.Tab, bool, bool, bool) needs { std.sys.Env } {
     let args = std.os.args()
     let tab = quip_voice.ui.Tab.Settings
     let preview_overlay = false
     let headless_render = false
+    let start_in_tray = false
     let i: u64 = 0u64
     while i < args.len() {
         if args[i] == "--tab" && i + 1u64 < args.len() {
@@ -26,10 +27,12 @@ priv fn parse_cli_preview() -> (quip_voice.ui.Tab, bool, bool) needs { std.sys.E
             else { tab = .Settings }
         } else if args[i] == "--headless-render" {
             headless_render = true
+        } else if args[i] == "--tray" {
+            start_in_tray = true
         }
         i += 1u64
     }
-    (tab, preview_overlay, headless_render)
+    (tab, preview_overlay, headless_render, start_in_tray)
 }
 
 priv fn draw_main_window(s: quip_voice.ui.AppState, mut v: ui.View<quip_voice.ui.Msg>) needs { std.sys.Fs } {
@@ -110,9 +113,10 @@ priv fn declare_shell(s: quip_voice.ui.AppState, mut sh: ui.app.Shell<quip_voice
         }
     }
 
-    // Always keep the transparent OverlayHud pre-created (hidden when idle = 0 wakeups,
-    // instant <5ms reveal when Left Option is pressed, zero black corners via OverlayHud).
-    if !s.headless_render || s.preview_only {
+    // Keep OverlayHud pre-created ONLY in menu-bar standby (!s.main_visible) or while visible:
+    // keeping 1 live window while Main is open & idle avoids Runner's 16ms multi-window poll cap
+    // (dropping idle CPU from ~2% / 475 CSW/s to 0.0%) and avoids duplicate Metal glyph/icon atlases.
+    if s.preview_only || (!s.headless_render && (s.overlay_visible || !s.main_visible)) {
         sh.window_with(
             quip_voice.ui.WinId.Overlay,
             "Quip",
@@ -151,9 +155,9 @@ priv fn declare_shell(s: quip_voice.ui.AppState, mut sh: ui.app.Shell<quip_voice
 
 pub fn main() -> u8 {
     provide { std.sys.Host, ui.WindowHost, quip_voice.platform.BridgeSys } {
-        let (initial_tab, preview_overlay, headless_render) = parse_cli_preview()
+        let (initial_tab, preview_overlay, headless_render, start_in_tray) = parse_cli_preview()
         let assets = resolve_assets_dir()
-        let state = quip_voice.ui.init_app_state(assets, initial_tab, preview_overlay, headless_render)
+        let state = quip_voice.ui.init_app_state(assets, initial_tab, preview_overlay, headless_render, start_in_tray)
 
         let runner = ui.app.Runner.open<quip_voice.ui.WinId, quip_voice.ui.Msg>()
         defer runner.close()

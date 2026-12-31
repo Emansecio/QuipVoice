@@ -54,10 +54,10 @@ pub fn draw_history_page(s: AppState, mut v: ui.View<Msg>) {
                 let shown: u64 = 0u64
                 let i: u64 = 0u64
                 while i < s.history.entries.len() {
-                    let item = s.history.entries[i].clone()
+                    let item = s.history.entries[i]
                     let matches = q_lower.is_empty()
-                        || quip_voice.memory.to_lower(item.text).contains(q_lower)
-                        || quip_voice.memory.to_lower(item.target_app).contains(q_lower)
+                        || quip_voice.memory.contains_lower(item.text, q_lower)
+                        || quip_voice.memory.contains_lower(item.target_app, q_lower)
                     if matches {
                         shown += 1u64
                         v.col_at("hist_item", item.id, ui.Box { w: .Fill, h: .Hug, gap: 10.0, style: card_st }) { mut v =>

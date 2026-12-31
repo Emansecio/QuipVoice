@@ -97,3 +97,51 @@ test "accent-tolerant matching and PT-BR proper name phonetic learning" {
     let fixed = apply_preferred_spelling("testando o Clóde no emansecia", snap, "projeto")
     assert fixed == "testando o Claude no Emansecio"
 }
+
+test "zero-alloc text helpers and compiled lexicon match reference behavior" {
+    assert eq_ignore_case("Clóde", "clÓDE")
+    assert eq_ignore_case("Água", "água")
+    assert !eq_ignore_case("Clóde", "Clode")
+    assert !eq_ignore_case("curto", "curtos")
+
+    assert contains_lower("Rodando no Quip Voice com Áudio Local", "áudio local")
+    assert contains_lower("Supabase + FastAPI", "fastapi")
+    assert !contains_lower("Supabase", "superbase")
+
+    // Overlapping digraphs ("aceite", "guerra", "queijo", "nascer", "emansecia", "action")
+    assert phonetic_key("aceite") == "aset"
+    assert phonetic_key("guerra") == "gera"
+    assert phonetic_key("queijo") == "kego"
+    assert phonetic_key("nascer") == "naser"
+    assert phonetic_key("action") == "akx"
+    assert levenshtein_ascii("emansecia", "emansecio") == 1u64
+    assert levenshtein_ascii("curto", "muitomaislongo") == levenshtein_ascii("muitomaislongo", "curto")
+
+    // CompiledLexicon handles multi-token priority, compound rescue, and contextual rules identically.
+    let snap = LexiconSnapshot {}
+    let _ = upsert_saved(mut snap, "FastAPI", "", 1000i64)
+    let _ = upsert_saved(mut snap, "Google Cloud", "gugol claude", 1001i64)
+    let _ = upsert_saved(mut snap, "Claude", "claude", 1002i64)
+    let _ = record_automatic_corrections(
+        mut snap,
+        "subir o hub do painel agora",
+        "subir o HUD do painel agora",
+        "interface",
+        2000i64,
+    )
+    let compiled = compile_lexicon(snap)
+    let out_with_ctx = apply_preferred_spelling_compiled(
+        "subi o fast api no gugol claude com o hub do painel",
+        compiled,
+        "interface",
+    )
+    assert out_with_ctx == "subi o FastAPI no Google Cloud com o HUD do painel"
+
+    // Contextual rule ("hub -> HUD") must NOT fire when context hints are absent.
+    let out_no_ctx = apply_preferred_spelling_compiled(
+        "comprei um hub usb novo",
+        compiled,
+        "hardware",
+    )
+    assert out_no_ctx == "comprei um hub usb novo"
+}

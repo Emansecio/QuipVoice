@@ -88,7 +88,69 @@ pub fn to_lower(s: str) -> str {
 }
 
 pub fn eq_ignore_case(a: str, b: str) -> bool {
-    to_lower(a) == to_lower(b)
+    let n = a.len()
+    if n != b.len() { return false }
+    let pos: u64 = 0u64
+    while pos < n {
+        let ba = a.byte(pos)
+        let bb = b.byte(pos)
+        if ba < 128u8 && bb < 128u8 {
+            let la = if ba >= 65u8 && ba <= 90u8 { ba + 32u8 } else { ba }
+            let lb = if bb >= 65u8 && bb <= 90u8 { bb + 32u8 } else { bb }
+            if la != lb { return false }
+            pos += 1u64
+        } else if ba < 128u8 || bb < 128u8 {
+            return false
+        } else {
+            let da = std.text.decode_char(a, pos)
+            let db = std.text.decode_char(b, pos)
+            if da.len != db.len || to_lower_cp(da.c) != to_lower_cp(db.c) {
+                return false
+            }
+            pos += da.len
+        }
+    }
+    true
+}
+
+/// Zero-allocation case-insensitive substring check against an already-lowercased needle.
+pub fn contains_lower(haystack: str, needle_lower: str) -> bool {
+    let nl = needle_lower.len()
+    if nl == 0u64 { return true }
+    let hl = haystack.len()
+    if nl > hl { return false }
+    let limit = hl - nl
+    let start: u64 = 0u64
+    while start <= limit {
+        // Only test valid UTF-8 codepoint boundaries.
+        if (haystack.byte(start) & 0xC0u8) != 0x80u8 {
+            let k: u64 = 0u64
+            let ok = true
+            while k < nl {
+                let hb = haystack.byte(start + k)
+                let nb = needle_lower.byte(k)
+                if hb < 128u8 && nb < 128u8 {
+                    let lh = if hb >= 65u8 && hb <= 90u8 { hb + 32u8 } else { hb }
+                    if lh != nb { ok = false; break }
+                    k += 1u64
+                } else if hb < 128u8 || nb < 128u8 {
+                    ok = false
+                    break
+                } else {
+                    let dh = std.text.decode_char(haystack, start + k)
+                    let dn = std.text.decode_char(needle_lower, k)
+                    if dh.len != dn.len || to_lower_cp(dh.c) != dn.c {
+                        ok = false
+                        break
+                    }
+                    k += dh.len
+                }
+            }
+            if ok { return true }
+        }
+        start += 1u64
+    }
+    false
 }
 
 pub fn fold_accent_cp(cp: u32) -> u32 {
@@ -280,54 +342,98 @@ pub fn extract_tokens(text: str) -> Vec<str> {
     move out
 }
 
-/// PT-BR + EN phonetic key matching HexDroid's PersonalLexiconLogic.phoneticKey (enhanced for PT-BR sibilants/digraphs).
-pub fn phonetic_key(folded: str) -> str {
-    if folded.is_empty() { return "" }
-    let s = folded
-        .replace("tion", "x")
-        .replace("ph", "f")
-        .replace("qu", "k")
-        .replace("ck", "k")
-        .replace("ch", "x")
-        .replace("sh", "x")
-        .replace("lh", "l")
-        .replace("nh", "n")
-        .replace("ss", "s")
-        .replace("sc", "s")
-        .replace("xc", "s")
-        .replace("ce", "se")
-        .replace("ci", "si")
-        .replace("ge", "je")
-        .replace("gi", "ji")
-        .replace("gue", "ge")
-        .replace("gui", "gi")
-        .replace("au", "o")
-        .replace("ou", "o")
-        .replace("ai", "e")
-        .replace("ei", "e")
-        .replace("th", "t")
-        .replace("y", "i")
-        .replace("w", "v")
-        .replace("z", "s")
-        .replace("j", "g")
-        .replace("c", "k")
-        .replace("h", "")
-    if s.len() >= 5u64 && s.ends_with("e") {
-        let cut = s.len() - 1u64
-        s = s[0u64..cut].clone()
+priv fn replace_ascii_in_place(mut buf: Vec<u8>, len: u64, pat: str, rep: str) -> u64 {
+    let plen = pat.len()
+    let rlen = rep.len()
+    if plen == 0u64 || len < plen { return len }
+    let read: u64 = 0u64
+    let write: u64 = 0u64
+    while read < len {
+        if read + plen <= len {
+            let matched = true
+            let k: u64 = 0u64
+            while k < plen {
+                if buf[read + k] != pat.byte(k) {
+                    matched = false
+                    break
+                }
+                k += 1u64
+            }
+            if matched {
+                let r: u64 = 0u64
+                while r < rlen {
+                    buf[write + r] = rep.byte(r)
+                    r += 1u64
+                }
+                write += rlen
+                read += plen
+                continue
+            }
+        }
+        buf[write] = buf[read]
+        write += 1u64
+        read += 1u64
     }
-    let b = std.bytes.Bytes.with_capacity(s.len())
+    write
+}
+
+/// PT-BR + EN phonetic key matching HexDroid's PersonalLexiconLogic.phoneticKey (single-buffer in-place).
+pub fn phonetic_key(folded: str) -> str {
+    let flen = folded.len()
+    if flen == 0u64 { return "" }
+    let buf: Vec<u8> = Vec.with_capacity(flen)
+    let idx: u64 = 0u64
+    while idx < flen {
+        buf.push(folded.byte(idx))
+        idx += 1u64
+    }
+    let len = flen
+    len = replace_ascii_in_place(mut buf, len, "tion", "x")
+    len = replace_ascii_in_place(mut buf, len, "ph", "f")
+    len = replace_ascii_in_place(mut buf, len, "qu", "k")
+    len = replace_ascii_in_place(mut buf, len, "ck", "k")
+    len = replace_ascii_in_place(mut buf, len, "ch", "x")
+    len = replace_ascii_in_place(mut buf, len, "sh", "x")
+    len = replace_ascii_in_place(mut buf, len, "lh", "l")
+    len = replace_ascii_in_place(mut buf, len, "nh", "n")
+    len = replace_ascii_in_place(mut buf, len, "ss", "s")
+    len = replace_ascii_in_place(mut buf, len, "sc", "s")
+    len = replace_ascii_in_place(mut buf, len, "xc", "s")
+    len = replace_ascii_in_place(mut buf, len, "ce", "se")
+    len = replace_ascii_in_place(mut buf, len, "ci", "si")
+    len = replace_ascii_in_place(mut buf, len, "ge", "je")
+    len = replace_ascii_in_place(mut buf, len, "gi", "ji")
+    len = replace_ascii_in_place(mut buf, len, "gue", "ge")
+    len = replace_ascii_in_place(mut buf, len, "gui", "gi")
+    len = replace_ascii_in_place(mut buf, len, "au", "o")
+    len = replace_ascii_in_place(mut buf, len, "ou", "o")
+    len = replace_ascii_in_place(mut buf, len, "ai", "e")
+    len = replace_ascii_in_place(mut buf, len, "ei", "e")
+    len = replace_ascii_in_place(mut buf, len, "th", "t")
+    len = replace_ascii_in_place(mut buf, len, "y", "i")
+    len = replace_ascii_in_place(mut buf, len, "w", "v")
+    len = replace_ascii_in_place(mut buf, len, "z", "s")
+    len = replace_ascii_in_place(mut buf, len, "j", "g")
+    len = replace_ascii_in_place(mut buf, len, "c", "k")
+    len = replace_ascii_in_place(mut buf, len, "h", "")
+    if len >= 5u64 && buf[len - 1u64] == 101u8 {
+        len -= 1u64
+    }
+    let out_len: u64 = 0u64
     let prev: u8 = 0u8
     let i: u64 = 0u64
-    while i < s.len() {
-        let ch = s.byte(i)
+    while i < len {
+        let ch = buf[i]
         if ch != prev {
-            b.push_byte(ch)
+            buf[out_len] = ch
+            out_len += 1u64
             prev = ch
         }
         i += 1u64
     }
-    try { b.to_str()? } catch { std.Malformed { .. } => s }
+    if out_len == 0u64 { return "" }
+    let slice = buf.view_of()[0u64..out_len]
+    try { std.text.from_utf8_slice(slice)? } catch { std.Malformed { .. } => "" }
 }
 
 pub fn levenshtein_ascii(a: str, b: str) -> u64 {
@@ -336,39 +442,36 @@ pub fn levenshtein_ascii(a: str, b: str) -> u64 {
     let lb = b.len()
     if la == 0u64 { return lb }
     if lb == 0u64 { return la }
+    if la < lb { return levenshtein_ascii(b, a) }
 
-    let prev: Vec<u64> = Vec.with_capacity(lb + 1u64)
-    let cur: Vec<u64> = Vec.with_capacity(lb + 1u64)
+    let row: Vec<u64> = Vec.with_capacity(lb + 1u64)
     let j: u64 = 0u64
     while j <= lb {
-        prev.push(j)
-        cur.push(0u64)
+        row.push(j)
         j += 1u64
     }
 
     let i: u64 = 1u64
     while i <= la {
-        cur[0u64] = i
+        let prev_diag = row[0u64]
+        row[0u64] = i
         let ca = a.byte(i - 1u64)
         let k: u64 = 1u64
         while k <= lb {
+            let old_row_k = row[k]
             let cost: u64 = if ca == b.byte(k - 1u64) { 0u64 } else { 1u64 }
-            let del = prev[k] + 1u64
-            let ins = cur[k - 1u64] + 1u64
-            let sub = prev[k - 1u64] + cost
+            let del = old_row_k + 1u64
+            let ins = row[k - 1u64] + 1u64
+            let sub = prev_diag + cost
             let m = if del < ins { del } else { ins }
             if sub < m { m = sub }
-            cur[k] = m
+            row[k] = m
+            prev_diag = old_row_k
             k += 1u64
-        }
-        let c: u64 = 0u64
-        while c <= lb {
-            prev[c] = cur[c]
-            c += 1u64
         }
         i += 1u64
     }
-    prev[lb]
+    row[lb]
 }
 
 pub fn phonetic_similarity(a: str, b: str) -> f64 {

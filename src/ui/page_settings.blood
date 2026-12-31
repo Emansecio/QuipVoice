@@ -157,9 +157,9 @@ pub fn draw_settings_page(s: AppState, mut v: ui.View<Msg>) {
                 v.button_styled("mic_sys", "Padrão do sistema", if def_active { chip_act } else { chip_st }, Msg.SelectMic { uid: "" })
                 let i: u64 = 0u64
                 while i < s.mics.len() {
-                    let dev = s.mics[i].clone()
+                    let dev = s.mics[i]
                     let is_sel = s.config.selected_mic_uid == dev.uid
-                    v.button_styled("mic_d_$i", dev.name, if is_sel { chip_act } else { chip_st }, Msg.SelectMic { uid: dev.uid })
+                    v.button_styled("mic_d_$i", dev.name, if is_sel { chip_act } else { chip_st }, Msg.SelectMic { uid: dev.uid.clone() })
                     i += 1u64
                 }
             }

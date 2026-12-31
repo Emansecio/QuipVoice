@@ -1,5 +1,26 @@
 namespace quip_voice.ui
 
+priv fn wave_bar_base_h(i: u64) -> f32 {
+    let dist = if i >= 5u64 { i - 5u64 } else { 5u64 - i }
+    6.0 - dist.to_f32() * 0.5
+}
+
+priv fn wave_bar_key(i: u64) -> str {
+    match i {
+        0u64 => "wb_0",
+        1u64 => "wb_1",
+        2u64 => "wb_2",
+        3u64 => "wb_3",
+        4u64 => "wb_4",
+        5u64 => "wb_5",
+        6u64 => "wb_6",
+        7u64 => "wb_7",
+        8u64 => "wb_8",
+        9u64 => "wb_9",
+        _ => "wb_10",
+    }
+}
+
 /// Ultra-minimalist Hex-sized Luminous floating pill (118 x 30 pt, transparent OverlayHud).
 /// Zero black corners, zero extra chrome: slim spectral rim + live voice bars + brief delivery tick.
 /// Note: `.Idle` (hidden boot/standby frame) renders the exact `.Recording` bar capsule so the
@@ -39,21 +60,22 @@ pub fn draw_overlay_pill(s: AppState, mut v: ui.View<Msg>) {
 
     v.row("ov_pill", ui.Box { w: .Fill, h: .Fill, gap: 4.0, align: .Center, justify: .Center, style: pill_st }) { mut v =>
         if is_recording {
-            // 11 slim live bars reacting symmetrically to voice amplitude (subtle baseline contour at t=0)
-            let base: Vec<f32> = [3.5, 4.0, 4.5, 5.0, 5.5, 6.0, 5.5, 5.0, 4.5, 4.0, 3.5]
+            // 11 slim live bars reacting symmetrically to voice amplitude (0 heap allocations at 120 Hz!)
+            let left_st = v.style(ui.Style { bg: .Some(accent_blue_text()), corners: .Capsule })
+            let mid_st = v.style(ui.Style { bg: .Some(text_display()), corners: .Capsule })
+            let right_st = v.style(ui.Style { bg: .Some(accent_violet_text()), corners: .Capsule })
             let i: u64 = 0u64
             while i < 11u64 {
                 let amp = if i < s.wave_bars.len() { s.wave_bars[i] } else { 0.0 }
-                let h = base[i] + amp * 12.0
-                let col = if i < 4u64 {
-                    accent_blue_text()
+                let h = wave_bar_base_h(i) + amp * 12.0
+                let bar_st = if i < 4u64 {
+                    left_st
                 } else if i < 7u64 {
-                    text_display()
+                    mid_st
                 } else {
-                    accent_violet_text()
+                    right_st
                 }
-                let bar_st = v.style(ui.Style { bg: .Some(col), corners: .Capsule })
-                v.rect("wb_$i", ui.Box { w: .Fixed { pt: 2.5 }, h: .Fixed { pt: h }, style: bar_st })
+                v.rect(wave_bar_key(i), ui.Box { w: .Fixed { pt: 2.5 }, h: .Fixed { pt: h }, style: bar_st })
                 i += 1u64
             }
         } else if is_finalizing {

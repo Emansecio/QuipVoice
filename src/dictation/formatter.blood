@@ -31,9 +31,16 @@ priv fn is_no_space_after_prefix_cp(cp: u32) -> bool {
 }
 
 pub fn detect_cap_context(prefix_before_cursor: str) -> CapContext {
-    if prefix_before_cursor.is_empty() { return .SentenceStart }
-    let cps: Vec<u32> = []
-    for cp in prefix_before_cursor.chars() {
+    let plen = prefix_before_cursor.len()
+    if plen == 0u64 { return .SentenceStart }
+    // Scan only a bounded UTF-8 tail window (up to 96 bytes) instead of decoding the entire prefix.
+    let start = if plen > 96u64 { plen - 96u64 } else { 0u64 }
+    while start < plen && (prefix_before_cursor.byte(start) & 0xC0u8) == 0x80u8 {
+        start += 1u64
+    }
+    let tail = prefix_before_cursor[start..plen]
+    let cps: Vec<u32> = Vec.with_capacity(tail.len())
+    for cp in tail.chars() {
         let v: u32 = cp
         cps.push(v)
     }
@@ -48,6 +55,24 @@ pub fn detect_cap_context(prefix_before_cursor: str) -> CapContext {
         }
         if is_closing_punct(cps[idx]) { return .SentenceStart }
         return if is_sentence_end(cps[idx]) { .SentenceStart } else { .Continuation }
+    }
+    if start > 0u64 {
+        // Rare case: >96 trailing spaces/closing quotes; inspect full string fallback.
+        let all_cps: Vec<u32> = Vec.with_capacity(plen)
+        for cp in prefix_before_cursor.chars() {
+            let v: u32 = cp
+            all_cps.push(v)
+        }
+        let j = all_cps.len()
+        while j > 0u64 {
+            j -= 1u64
+            let cp = all_cps[j]
+            if cp == 10u32 || cp == 13u32 { return .SentenceStart }
+            if quip_voice.memory.is_whitespace_cp(cp) { continue }
+            while j > 0u64 && is_closing_punct(all_cps[j]) { j -= 1u64 }
+            if is_closing_punct(all_cps[j]) { return .SentenceStart }
+            return if is_sentence_end(all_cps[j]) { .SentenceStart } else { .Continuation }
+        }
     }
     .SentenceStart
 }

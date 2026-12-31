@@ -47,7 +47,7 @@ pub fn draw_memory_page(s: AppState, mut v: ui.View<Msg>) {
                 let i: u64 = 0u64
                 while i < s.lexicon.auto_corrections.len() {
                     if i > 0u64 { draw_divider(mut v, "ma_div_$i") }
-                    let rule = s.lexicon.auto_corrections[i].clone()
+                    let rule = s.lexicon.auto_corrections[i]
                     v.row_at("ma_row", rule.id, ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, justify: .SpaceBetween }) { mut v =>
                         v.col("ma_l_${rule.id}", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
                             v.text("ma_pair_${rule.id}", "${rule.wrong_phrase}  ->  ${rule.right_phrase}", body_st)
@@ -80,7 +80,7 @@ pub fn draw_memory_page(s: AppState, mut v: ui.View<Msg>) {
                 let i: u64 = 0u64
                 while i < s.lexicon.saved.len() {
                     if i > 0u64 { draw_divider(mut v, "ms_div_$i") }
-                    let entry = s.lexicon.saved[i].clone()
+                    let entry = s.lexicon.saved[i]
                     v.row_at("ms_row", entry.id, ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, justify: .SpaceBetween }) { mut v =>
                         v.col("ms_l_${entry.id}", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
                             let headline = if entry.alias.is_empty() {
@@ -110,7 +110,7 @@ pub fn draw_memory_page(s: AppState, mut v: ui.View<Msg>) {
                 let i: u64 = 0u64
                 while i < max_show {
                     if i > 0u64 { draw_divider(mut v, "ml_div_$i") }
-                    let stat = s.lexicon.learned[i].clone()
+                    let stat = s.lexicon.learned[i]
                     v.row_at("ml_row", i, ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, justify: .SpaceBetween }) { mut v =>
                         v.row("ml_l_$i", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
                             v.text("ml_w_$i", stat.display_form, body_st)

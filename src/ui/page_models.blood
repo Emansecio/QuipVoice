@@ -72,7 +72,7 @@ pub fn draw_models_page(s: AppState, mut v: ui.View<Msg>) needs { std.sys.Fs } {
                 if i > 0u64 {
                     draw_divider(mut v, "pk_div_$i")
                 }
-                let pack = s.catalog[i].clone()
+                let pack = s.catalog[i]
                 let is_active = s.config.active_pack_id == pack.id
                 let is_installed = pack.bundled || quip_voice.state.pack_installed_on_disk(s.models_dir, pack.id)
                 let is_dl = s.downloading_pack == pack.id
@@ -93,9 +93,9 @@ pub fn draw_models_page(s: AppState, mut v: ui.View<Msg>) needs { std.sys.Fs } {
                     } else if is_dl {
                         v.text("pk_dl_$i", "Baixando…", style_accent_text(mut v))
                     } else if is_installed {
-                        v.button_styled("pk_use_$i", "Usar pacote", chip_st, Msg.SelectModelPack { pack_id: pack.id })
+                        v.button_styled("pk_use_$i", "Usar pacote", chip_st, Msg.SelectModelPack { pack_id: pack.id.clone() })
                     } else {
-                        v.button_styled("pk_get_$i", "Baixar", btn_tonal, Msg.DownloadModelPack { pack_id: pack.id, url: pack.remote_url })
+                        v.button_styled("pk_get_$i", "Baixar", btn_tonal, Msg.DownloadModelPack { pack_id: pack.id.clone(), url: pack.remote_url.clone() })
                     }
                 }
                 i += 1u64

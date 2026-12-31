@@ -74,6 +74,7 @@ pub struct AppState {
     pub config: quip_voice.state.AppConfig = quip_voice.state.AppConfig {}
     pub history: quip_voice.state.HistoryVault = quip_voice.state.HistoryVault {}
     pub lexicon: quip_voice.memory.LexiconSnapshot = quip_voice.memory.LexiconSnapshot {}
+    pub compiled_lexicon: quip_voice.memory.CompiledLexicon = quip_voice.memory.CompiledLexicon {}
     pub mics: Vec<quip_voice.state.MicDevice> = []
     pub engine: quip_voice.state.EngineStatus = quip_voice.state.EngineStatus {}
     pub perms: quip_voice.platform.Permissions = quip_voice.platform.Permissions {}
@@ -109,11 +110,15 @@ pub fn set_toast(mut s: AppState, text: str, is_error: bool, mut cmds: ui.Cmds<M
     cmds.after(std.time.millis(3200i64), Msg.ClearToast)
 }
 
-pub fn sync_bias_to_bridge(s: AppState) needs { quip_voice.platform.BridgeSys } {
-    let ctx_raw = quip_voice.platform.focused_context_json()
+pub fn sync_bias_to_bridge(mut s: AppState) needs { quip_voice.platform.BridgeSys } {
+    let ctx_raw = if s.poll_buf.is_empty() {
+        quip_voice.platform.focused_context_json()
+    } else {
+        quip_voice.platform.focused_context_into(mut s.poll_buf)
+    }
     let fctx = quip_voice.state.parse_focused_context(ctx_raw)
     let payload = quip_voice.memory.build_context_payload(
-        s.lexicon.clone(),
+        s.lexicon,
         s.config.auto_learn_memory,
         fctx.prefix,
         fctx.bundle,
@@ -121,33 +126,64 @@ pub fn sync_bias_to_bridge(s: AppState) needs { quip_voice.platform.BridgeSys } 
     quip_voice.platform.set_bias_context(payload.title, payload.caption, payload.description)
 }
 
-pub fn sync_asr_config_to_bridge(s: AppState) needs { quip_voice.platform.BridgeSys } {
+pub fn sync_asr_config_to_bridge(mut s: AppState) needs { quip_voice.platform.BridgeSys } {
     quip_voice.platform.configure_asr(
         s.config.active_pack_id,
         s.config.language_mode,
         s.config.standby_idle_sec.to_i32(),
         s.config.sound_cues,
     )
-    quip_voice.platform.set_mic(s.config.selected_mic_uid)
-    sync_bias_to_bridge(s)
+    sync_bias_to_bridge(mut s)
+}
+
+priv fn refresh_compiled_lexicon_and_persist(mut s: AppState)
+    needs { quip_voice.platform.BridgeSys, std.sys.Fs }
+{
+    s.compiled_lexicon = quip_voice.memory.compile_lexicon(s.lexicon)
+    persist_lexicon(s)
+    sync_bias_to_bridge(mut s)
+}
+
+priv fn refresh_engine_status(mut s: AppState) needs { quip_voice.platform.BridgeSys } {
+    let raw = if s.poll_buf.is_empty() {
+        quip_voice.platform.engine_status_json()
+    } else {
+        quip_voice.platform.engine_status_into(mut s.poll_buf)
+    }
+    s.engine = quip_voice.state.parse_engine_status(raw)
+}
+
+priv fn refresh_mics_list(mut s: AppState) needs { quip_voice.platform.BridgeSys } {
+    let raw = if s.poll_buf.is_empty() {
+        quip_voice.platform.list_mics_json()
+    } else {
+        quip_voice.platform.list_mics_into(mut s.poll_buf)
+    }
+    s.mics = quip_voice.state.parse_mics(raw)
 }
 
 pub fn persist_config(s: AppState) needs { std.sys.Fs } {
     let p = quip_voice.state.config_path(s.home_dir)
-    quip_voice.state.save_config(p, s.config.clone())
+    quip_voice.state.save_config(p, s.config)
 }
 
 pub fn persist_history(s: AppState) needs { std.sys.Fs } {
     let p = quip_voice.state.history_path(s.home_dir)
-    quip_voice.state.save_history(p, s.history.clone())
+    quip_voice.state.save_history(p, s.history)
 }
 
 pub fn persist_lexicon(s: AppState) needs { std.sys.Fs } {
     let p = quip_voice.state.lexicon_path(s.home_dir)
-    quip_voice.memory.save_lexicon(p, s.lexicon.clone())
+    quip_voice.memory.save_lexicon(p, s.lexicon)
 }
 
-pub fn init_app_state(assets_dir: str, initial_tab: Tab, preview_overlay: bool, headless_render: bool) -> AppState
+pub fn init_app_state(
+    assets_dir: str,
+    initial_tab: Tab,
+    preview_overlay: bool,
+    headless_render: bool,
+    start_in_tray: bool,
+) -> AppState
     needs { quip_voice.platform.BridgeSys, std.sys.Fs }
 {
     let home = quip_voice.platform.home_dir()
@@ -157,18 +193,20 @@ pub fn init_app_state(assets_dir: str, initial_tab: Tab, preview_overlay: bool, 
     let cfg = quip_voice.state.load_config(quip_voice.state.config_path(home))
     let hist = quip_voice.state.load_history(quip_voice.state.history_path(home))
     let lex = quip_voice.memory.load_lexicon(quip_voice.state.lexicon_path(home))
+    let compiled = quip_voice.memory.compile_lexicon(lex)
 
     let s = AppState {
         home_dir: home,
         data_dir: data,
-        models_dir: models.clone(),
+        models_dir: models,
         assets_dir: assets_dir.clone(),
         config: move cfg,
         history: move hist,
         lexicon: move lex,
+        compiled_lexicon: move compiled,
         catalog: quip_voice.state.model_catalog(),
         active_tab: initial_tab,
-        main_visible: !preview_overlay,
+        main_visible: !preview_overlay && !start_in_tray,
         overlay_visible: preview_overlay,
         preview_only: preview_overlay,
         headless_render,
@@ -203,12 +241,13 @@ pub fn init_app_state(assets_dir: str, initial_tab: Tab, preview_overlay: bool, 
     s.poll_buf = quip_voice.platform.alloc_poll_buf()
     s.wake_fd = quip_voice.platform.wake_fd()
     s.perms = quip_voice.platform.read_permissions()
-    s.mics = quip_voice.state.parse_mics(quip_voice.platform.list_mics_json())
-    s.engine = quip_voice.state.parse_engine_status(quip_voice.platform.engine_status_json())
+    refresh_mics_list(mut s)
+    refresh_engine_status(mut s)
     let (ox, oy) = quip_voice.platform.overlay_origin(118.0, 30.0)
     s.overlay_x = ox
     s.overlay_y = oy
-    sync_asr_config_to_bridge(s)
+    quip_voice.platform.set_mic(s.config.selected_mic_uid)
+    sync_asr_config_to_bridge(mut s)
     // Prewarm TinyASR so the very first Option hold streams with zero cold-load latency.
     quip_voice.platform.prewarm_asr()
     move s
@@ -248,14 +287,13 @@ priv fn handle_bridge_event(mut s: AppState, ev: quip_voice.platform.BridgeEvent
         // Overlay capsule displays reactive bars only; avoid unnecessary lexicon clones per partial.
     } else if ev.kind == quip_voice.platform.EV_FINAL_READY {
         let fin = quip_voice.state.parse_final_payload(ev.payload)
-        let spelled = quip_voice.memory.apply_preferred_spelling(fin.text, s.lexicon.clone(), fin.prefix)
-        let proper = quip_voice.memory.extract_preserved_proper_words(s.lexicon.clone())
+        let spelled = quip_voice.memory.apply_preferred_spelling_compiled(fin.text, s.compiled_lexicon, fin.prefix)
         let formatted = quip_voice.dictation.format_for_delivery(
             spelled,
             fin.prefix,
             fin.suffix,
             s.config.filler_cleanup,
-            proper,
+            s.compiled_lexicon.preserved_proper,
         )
         let trimmed = formatted.trim()
         if trimmed.is_empty() {
@@ -264,7 +302,7 @@ priv fn handle_bridge_event(mut s: AppState, ev: quip_voice.platform.BridgeEvent
             s.overlay_seq += 1u64
             cmds.after(std.time.millis(750i64), Msg.DismissOverlay)
         } else {
-            let res = quip_voice.platform.deliver_text(formatted, s.config.auto_learn_memory)
+            let res = quip_voice.platform.deliver_text_into(formatted, s.config.auto_learn_memory, mut s.poll_buf)
             let pasted = res.mode == quip_voice.platform.DELIVER_PASTED
             let now = quip_voice.platform.now_ms()
             let vault_text = quip_voice.memory.capitalize_first(trimmed)
@@ -281,10 +319,9 @@ priv fn handle_bridge_event(mut s: AppState, ev: quip_voice.platform.BridgeEvent
             persist_history(s)
 
             if s.config.auto_learn_memory {
-                let fctx = quip_voice.state.parse_focused_context(quip_voice.platform.focused_context_json())
+                let fctx = quip_voice.state.parse_focused_context(quip_voice.platform.focused_context_into(mut s.poll_buf))
                 quip_voice.memory.learn_from_transcript(mut s.lexicon, vault_text, fctx.bundle, now)
-                persist_lexicon(s)
-                sync_bias_to_bridge(s)
+                refresh_compiled_lexicon_and_persist(mut s)
             }
 
             s.phase = .Delivered
@@ -293,7 +330,7 @@ priv fn handle_bridge_event(mut s: AppState, ev: quip_voice.platform.BridgeEvent
             s.overlay_seq += 1u64
             cmds.after(std.time.millis(650i64), Msg.DismissOverlay)
         }
-        s.engine = quip_voice.state.parse_engine_status(quip_voice.platform.engine_status_json())
+        refresh_engine_status(mut s)
     } else if ev.kind == quip_voice.platform.EV_CORRECTION_OBSERVED {
         if s.config.auto_learn_memory {
             let corr = quip_voice.state.parse_correction_payload(ev.payload)
@@ -306,21 +343,20 @@ priv fn handle_bridge_event(mut s: AppState, ev: quip_voice.platform.BridgeEvent
                 now,
             )
             if n > 0u64 {
-                persist_lexicon(s)
-                sync_bias_to_bridge(s)
+                refresh_compiled_lexicon_and_persist(mut s)
                 set_toast(mut s, "Memória aprendeu $n correção", false, mut cmds)
             }
         }
     } else if ev.kind == quip_voice.platform.EV_TRAY_SHOW {
         s.main_visible = true
         s.perms = quip_voice.platform.read_permissions()
-        s.engine = quip_voice.state.parse_engine_status(quip_voice.platform.engine_status_json())
+        refresh_engine_status(mut s)
         quip_voice.platform.activate_app()
     } else if ev.kind == quip_voice.platform.EV_TRAY_QUIT {
         s.should_quit = true
         cmds.quit()
     } else if ev.kind == quip_voice.platform.EV_ENGINE_STATE {
-        s.engine = quip_voice.state.parse_engine_status(quip_voice.platform.engine_status_json())
+        refresh_engine_status(mut s)
     } else if ev.kind == quip_voice.platform.EV_MODEL_DOWNLOAD {
         let dl = quip_voice.state.parse_download_payload(ev.payload)
         if dl.status == "downloading" {
@@ -332,7 +368,7 @@ priv fn handle_bridge_event(mut s: AppState, ev: quip_voice.platform.BridgeEvent
             s.downloading_pack = ""
             set_toast(mut s, "Falha ao baixar ${dl.pack}", true, mut cmds)
         }
-        s.engine = quip_voice.state.parse_engine_status(quip_voice.platform.engine_status_json())
+        refresh_engine_status(mut s)
     }
 }
 
@@ -344,14 +380,14 @@ pub fn update_state(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>)
             s.active_tab = tab
             if tab == .Settings {
                 s.perms = quip_voice.platform.read_permissions()
-                s.mics = quip_voice.state.parse_mics(quip_voice.platform.list_mics_json())
+                refresh_mics_list(mut s)
             } else if tab == .Models {
-                s.engine = quip_voice.state.parse_engine_status(quip_voice.platform.engine_status_json())
+                refresh_engine_status(mut s)
             }
         }
         .RefreshPermissions => {
             s.perms = quip_voice.platform.read_permissions()
-            s.engine = quip_voice.state.parse_engine_status(quip_voice.platform.engine_status_json())
+            refresh_engine_status(mut s)
         }
         .RequestMicPermission => {
             quip_voice.platform.request_mic()
@@ -361,18 +397,22 @@ pub fn update_state(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>)
             quip_voice.platform.open_privacy(kind)
         }
         .RefreshMics => {
-            s.mics = quip_voice.state.parse_mics(quip_voice.platform.list_mics_json())
+            refresh_mics_list(mut s)
             set_toast(mut s, "Lista de microfones atualizada", false, mut cmds)
         }
         .SelectMic { uid } => {
-            s.config.selected_mic_uid = move uid
-            quip_voice.platform.set_mic(s.config.selected_mic_uid)
-            persist_config(s)
+            if s.config.selected_mic_uid != uid {
+                s.config.selected_mic_uid = move uid
+                quip_voice.platform.set_mic(s.config.selected_mic_uid)
+                persist_config(s)
+            }
         }
         .SelectLanguage { mode } => {
-            s.config.language_mode = move mode
-            sync_asr_config_to_bridge(s)
-            persist_config(s)
+            if s.config.language_mode != mode {
+                s.config.language_mode = move mode
+                sync_asr_config_to_bridge(mut s)
+                persist_config(s)
+            }
         }
         .ToggleOverlay => {
             s.config.show_overlay = !s.config.show_overlay
@@ -380,7 +420,7 @@ pub fn update_state(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>)
         }
         .ToggleAutoLearn => {
             s.config.auto_learn_memory = !s.config.auto_learn_memory
-            sync_bias_to_bridge(s)
+            sync_bias_to_bridge(mut s)
             persist_config(s)
         }
         .ToggleFillerCleanup => {
@@ -389,19 +429,21 @@ pub fn update_state(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>)
         }
         .ToggleSoundCues => {
             s.config.sound_cues = !s.config.sound_cues
-            sync_asr_config_to_bridge(s)
+            sync_asr_config_to_bridge(mut s)
             persist_config(s)
         }
         .SelectStandbySec { sec } => {
-            s.config.standby_idle_sec = sec
-            sync_asr_config_to_bridge(s)
-            persist_config(s)
+            if s.config.standby_idle_sec != sec {
+                s.config.standby_idle_sec = sec
+                sync_asr_config_to_bridge(mut s)
+                persist_config(s)
+            }
         }
         .ToggleManualCapture => {
             if s.phase == .Recording {
                 quip_voice.platform.finish_capture()
             } else if s.phase == .Idle || s.phase == .Delivered || s.phase == .Notice {
-                sync_bias_to_bridge(s)
+                sync_bias_to_bridge(mut s)
                 quip_voice.platform.begin_capture()
             }
         }
@@ -415,7 +457,7 @@ pub fn update_state(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>)
         }
         .SelectModelPack { pack_id } => {
             s.config.active_pack_id = move pack_id
-            sync_asr_config_to_bridge(s)
+            sync_asr_config_to_bridge(mut s)
             persist_config(s)
             quip_voice.platform.prewarm_asr()
             set_toast(mut s, "Pacote ${s.config.active_pack_id} selecionado", false, mut cmds)
@@ -460,8 +502,7 @@ pub fn update_state(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>)
                     let now = quip_voice.platform.now_ms()
                     if quip_voice.memory.upsert_saved(mut s.lexicon, p.term, p.alias, now) {
                         s.memory_input = ""
-                        persist_lexicon(s)
-                        sync_bias_to_bridge(s)
+                        refresh_compiled_lexicon_and_persist(mut s)
                         set_toast(mut s, "Regra salva na Memória", false, mut cmds)
                     }
                 }
@@ -472,36 +513,31 @@ pub fn update_state(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>)
         }
         .RemoveSavedVocab { id } => {
             if quip_voice.memory.remove_saved(mut s.lexicon, id) {
-                persist_lexicon(s)
-                sync_bias_to_bridge(s)
+                refresh_compiled_lexicon_and_persist(mut s)
             }
         }
         .PromoteAutoRule { id } => {
             let now = quip_voice.platform.now_ms()
             if quip_voice.memory.promote_auto_correction(mut s.lexicon, id, now) {
-                persist_lexicon(s)
-                sync_bias_to_bridge(s)
+                refresh_compiled_lexicon_and_persist(mut s)
                 set_toast(mut s, "Correção fixada no vocabulário", false, mut cmds)
             }
         }
         .DismissAutoRule { id } => {
             if quip_voice.memory.dismiss_auto_correction(mut s.lexicon, id) {
-                persist_lexicon(s)
-                sync_bias_to_bridge(s)
+                refresh_compiled_lexicon_and_persist(mut s)
             }
         }
         .PromoteLearnedWord { key } => {
             let now = quip_voice.platform.now_ms()
             if quip_voice.memory.promote_learned(mut s.lexicon, key, now) {
-                persist_lexicon(s)
-                sync_bias_to_bridge(s)
+                refresh_compiled_lexicon_and_persist(mut s)
                 set_toast(mut s, "Termo fixado na Memória", false, mut cmds)
             }
         }
         .DismissLearnedWord { key } => {
             if quip_voice.memory.dismiss_learned(mut s.lexicon, key) {
-                persist_lexicon(s)
-                sync_bias_to_bridge(s)
+                refresh_compiled_lexicon_and_persist(mut s)
             }
         }
         .BridgeWake => {

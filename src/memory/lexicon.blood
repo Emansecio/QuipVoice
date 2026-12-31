@@ -71,6 +71,14 @@ pub struct DetectedCorrection {
     pub requires_context: bool
 }
 
+pub struct CompiledLexicon {
+    compound_keys: Vec<str> = []
+    compound_vals: Vec<str> = []
+    rules: Vec<RewriteRule> = []
+    pub preserved_proper: Vec<str> = []
+    pub has_any: bool = false
+}
+
 priv struct TokenHunk {
     wrong_tokens: Vec<str>
     right_tokens: Vec<str>
@@ -910,7 +918,7 @@ pub fn build_context_payload(
     VocabContextPayload { title, caption, description: desc }
 }
 
-priv fn apply_compound_split_rescue(text: str, snap: LexiconSnapshot) -> str {
+priv fn collect_compound_candidates(snap: LexiconSnapshot) -> (Vec<str>, Vec<str>) {
     let compound_keys: Vec<str> = []
     let compound_vals: Vec<str> = []
 
@@ -944,7 +952,14 @@ priv fn apply_compound_split_rescue(text: str, snap: LexiconSnapshot) -> str {
             }
         }
     }
+    (move compound_keys, move compound_vals)
+}
 
+priv fn apply_compound_split_rescue_compiled(
+    text: str,
+    compound_keys: Vec<str>,
+    compound_vals: Vec<str>,
+) -> str {
     if compound_keys.is_empty() { return text.clone() }
     let spans = extract_word_spans(text)
     if spans.len() < 2u64 { return text.clone() }
@@ -954,22 +969,23 @@ priv fn apply_compound_split_rescue(text: str, snap: LexiconSnapshot) -> str {
     let i: u64 = 0u64
     while i < spans.len() {
         if i + 1u64 < spans.len() {
-            let s1 = spans[i].clone()
-            let s2 = spans[i + 1u64].clone()
+            let s1 = spans[i]
+            let s2 = spans[i + 1u64]
             let between = text[s1.end..s2.start]
             if between == " " {
                 let joined = "${fold_for_comparison(s1.text)}${fold_for_comparison(s2.text)}"
-                let hit: Option<str> = .None
+                let hit_idx: Option<u64> = .None
                 let k: u64 = 0u64
                 while k < compound_keys.len() {
                     if compound_keys[k] == joined {
-                        hit = .Some(compound_vals[k].clone())
+                        hit_idx = .Some(k)
                         break
                     }
                     k += 1u64
                 }
-                match move hit {
-                    .Some(repl) => {
+                match hit_idx {
+                    .Some(idx) => {
+                        let repl = compound_vals[idx]
                         out.push_str(text[cursor..s1.start])
                         let explicit_cased = has_any_upper(repl)
                         let s1_starts_upper = match first_cp(s1.text) {
@@ -1005,7 +1021,7 @@ priv fn fold_token_list(tokens: Vec<str>) -> Vec<str> {
 }
 
 priv fn build_rewrite_rules(snap: LexiconSnapshot) -> Vec<RewriteRule> {
-    let rules: Vec<RewriteRule> = []
+    let raw_rules: Vec<RewriteRule> = []
     let seen: Vec<str> = []
 
     for e in snap.saved {
@@ -1015,12 +1031,12 @@ priv fn build_rewrite_rules(snap: LexiconSnapshot) -> Vec<RewriteRule> {
         if !alias.is_empty() {
             let ak = to_lower(alias)
             if !contains_str(seen, ak) {
-                seen.push(move ak)
-                let toks = extract_tokens(to_lower(alias))
+                seen.push(ak.clone())
+                let toks = extract_tokens(ak)
                 if !toks.is_empty() {
                     let folded = fold_token_list(toks)
                     let allow_fold = fold_for_comparison(alias) != fold_for_comparison(term)
-                    rules.push(RewriteRule {
+                    raw_rules.push(RewriteRule {
                         pattern_len: toks.len(),
                         pattern_tokens: move toks,
                         pattern_folded: move folded,
@@ -1035,11 +1051,11 @@ priv fn build_rewrite_rules(snap: LexiconSnapshot) -> Vec<RewriteRule> {
         }
         let tk = to_lower(term)
         if !contains_str(seen, tk) {
-            seen.push(move tk)
-            let toks = extract_tokens(to_lower(term))
+            seen.push(tk.clone())
+            let toks = extract_tokens(tk)
             if !toks.is_empty() {
                 let folded = fold_token_list(toks)
-                rules.push(RewriteRule {
+                raw_rules.push(RewriteRule {
                     pattern_len: toks.len(),
                     pattern_tokens: move toks,
                     pattern_folded: move folded,
@@ -1059,8 +1075,8 @@ priv fn build_rewrite_rules(snap: LexiconSnapshot) -> Vec<RewriteRule> {
         if char_count(wrong) < 2u64 || char_count(right) < 2u64 { continue }
         let wk = to_lower(wrong)
         if contains_str(seen, wk) { continue }
-        seen.push(move wk)
-        let toks = extract_tokens(to_lower(wrong))
+        seen.push(wk.clone())
+        let toks = extract_tokens(wk)
         if toks.is_empty() { continue }
         let folded_toks = fold_token_list(toks)
         let allow_fold = fold_for_comparison(wrong) != fold_for_comparison(right)
@@ -1069,7 +1085,7 @@ priv fn build_rewrite_rules(snap: LexiconSnapshot) -> Vec<RewriteRule> {
             let fh = fold_for_comparison(h)
             if !fh.is_empty() { folded_hints.push(move fh) }
         }
-        rules.push(RewriteRule {
+        raw_rules.push(RewriteRule {
             pattern_len: toks.len(),
             pattern_tokens: move toks,
             pattern_folded: move folded_toks,
@@ -1081,38 +1097,45 @@ priv fn build_rewrite_rules(snap: LexiconSnapshot) -> Vec<RewriteRule> {
         })
     }
 
-    // Sort longest token pattern first (simple insertion sort on small N <= 240).
+    let n = raw_rules.len()
+    if n <= 1u64 { return move raw_rules }
+
+    // Sort indices by descending pattern_len (0 struct clones during insertion sort).
+    let order: Vec<u64> = Vec.with_capacity(n)
+    let k: u64 = 0u64
+    while k < n {
+        order.push(k)
+        k += 1u64
+    }
     let i: u64 = 1u64
-    while i < rules.len() {
+    while i < n {
         let j = i
-        while j > 0u64 && rules[j].pattern_len > rules[j - 1u64].pattern_len {
-            let tmp = RewriteRule {
-                pattern_tokens: rules[j].pattern_tokens.clone(),
-                pattern_folded: rules[j].pattern_folded.clone(),
-                allow_accent_fold: rules[j].allow_accent_fold,
-                pattern_len: rules[j].pattern_len,
-                replacement: rules[j].replacement.clone(),
-                preserve_sentence_case: rules[j].preserve_sentence_case,
-                requires_context: rules[j].requires_context,
-                context_hints_folded: rules[j].context_hints_folded.clone(),
-            }
-            let prev_r = RewriteRule {
-                pattern_tokens: rules[j - 1u64].pattern_tokens.clone(),
-                pattern_folded: rules[j - 1u64].pattern_folded.clone(),
-                allow_accent_fold: rules[j - 1u64].allow_accent_fold,
-                pattern_len: rules[j - 1u64].pattern_len,
-                replacement: rules[j - 1u64].replacement.clone(),
-                preserve_sentence_case: rules[j - 1u64].preserve_sentence_case,
-                requires_context: rules[j - 1u64].requires_context,
-                context_hints_folded: rules[j - 1u64].context_hints_folded.clone(),
-            }
-            try { let _ = std.Vec.replace(mut rules, j, move prev_r)? } catch { std.NotFound { .. } => () }
-            try { let _ = std.Vec.replace(mut rules, j - 1u64, move tmp)? } catch { std.NotFound { .. } => () }
+        while j > 0u64 && raw_rules[order[j]].pattern_len > raw_rules[order[j - 1u64]].pattern_len {
+            let tmp_idx = order[j]
+            order[j] = order[j - 1u64]
+            order[j - 1u64] = tmp_idx
             j -= 1u64
         }
         i += 1u64
     }
-    move rules
+
+    let sorted: Vec<RewriteRule> = Vec.with_capacity(n)
+    let s_idx: u64 = 0u64
+    while s_idx < n {
+        let src = raw_rules[order[s_idx]]
+        sorted.push(RewriteRule {
+            pattern_tokens: src.pattern_tokens.clone(),
+            pattern_folded: src.pattern_folded.clone(),
+            allow_accent_fold: src.allow_accent_fold,
+            pattern_len: src.pattern_len,
+            replacement: src.replacement.clone(),
+            preserve_sentence_case: src.preserve_sentence_case,
+            requires_context: src.requires_context,
+            context_hints_folded: src.context_hints_folded.clone(),
+        })
+        s_idx += 1u64
+    }
+    move sorted
 }
 
 priv fn only_spaces(s: str) -> bool {
@@ -1123,31 +1146,30 @@ priv fn only_spaces(s: str) -> bool {
     true
 }
 
-/// Applies compound-split rescue and word-boundary-safe preferred spelling / learned corrections.
-pub fn apply_preferred_spelling(text: str, snap: LexiconSnapshot, surrounding_context: str) -> str {
-    if text.trim().is_empty() { return text.clone() }
-    if snap.saved.is_empty() && snap.auto_corrections.is_empty() && snap.learned.is_empty() {
-        return text.clone()
+/// Precompiles compound candidates, sorted rewrite rules, and preserved proper words for O(1) reuse across utterances.
+pub fn compile_lexicon(snap: LexiconSnapshot) -> CompiledLexicon {
+    let has_any = !snap.saved.is_empty() || !snap.auto_corrections.is_empty() || !snap.learned.is_empty()
+    if !has_any {
+        return CompiledLexicon {}
     }
-
-    let step1 = apply_compound_split_rescue(text, snap)
+    let (compound_keys, compound_vals) = collect_compound_candidates(snap)
     let rules = build_rewrite_rules(snap)
-    if rules.is_empty() { return move step1 }
+    let preserved_proper = extract_preserved_proper_words(snap)
+    CompiledLexicon {
+        compound_keys: move compound_keys,
+        compound_vals: move compound_vals,
+        rules: move rules,
+        preserved_proper: move preserved_proper,
+        has_any: true,
+    }
+}
 
-    // Build folded context bag for contextual rules.
-    let combined_ctx = if !surrounding_context.is_empty() {
-        "$surrounding_context $step1"
-    } else {
-        step1.clone()
-    }
-    let ctx_tokens = extract_tokens(combined_ctx)
-    let ctx_bag: Vec<str> = []
-    for ct in move ctx_tokens {
-        let f = fold_for_comparison(ct)
-        if f.len() >= 2u64 && !contains_str(ctx_bag, f) {
-            ctx_bag.push(move f)
-        }
-    }
+/// Fast path using precompiled lexicon tables; builds context bag lazily only if a contextual rule matches spoken tokens.
+pub fn apply_preferred_spelling_compiled(text: str, compiled: CompiledLexicon, surrounding_context: str) -> str {
+    if text.trim().is_empty() || !compiled.has_any { return text.clone() }
+
+    let step1 = apply_compound_split_rescue_compiled(text, compiled.compound_keys, compiled.compound_vals)
+    if compiled.rules.is_empty() { return move step1 }
 
     let spans = extract_word_spans(step1)
     if spans.is_empty() { return move step1 }
@@ -1159,6 +1181,9 @@ pub fn apply_preferred_spelling(text: str, snap: LexiconSnapshot, surrounding_co
         folded_spans.push(fold_for_comparison(sp.text))
     }
 
+    let ctx_bag_built = false
+    let ctx_bag: Vec<str> = []
+
     let out = std.bytes.Bytes.with_capacity(step1.len() + 32u64)
     let cursor: u64 = 0u64
     let i: u64 = 0u64
@@ -1169,18 +1194,8 @@ pub fn apply_preferred_spelling(text: str, snap: LexiconSnapshot, surrounding_co
         let matched_repl = ""
         let preserve_case = false
 
-        for rule in rules {
+        for rule in compiled.rules {
             if i + rule.pattern_len > spans.len() { continue }
-            if rule.requires_context {
-                let ctx_ok = false
-                for h in rule.context_hints_folded {
-                    if contains_str(ctx_bag, h) {
-                        ctx_ok = true
-                        break
-                    }
-                }
-                if !ctx_ok { continue }
-            }
 
             let ok = true
             let k: u64 = 0u64
@@ -1200,17 +1215,43 @@ pub fn apply_preferred_spelling(text: str, snap: LexiconSnapshot, surrounding_co
                 }
                 k += 1u64
             }
-            if ok {
-                matched_len = rule.pattern_len
-                matched_repl = rule.replacement.clone()
-                preserve_case = rule.preserve_sentence_case
-                break
+            if !ok { continue }
+
+            if rule.requires_context {
+                if !ctx_bag_built {
+                    ctx_bag_built = true
+                    let combined_ctx = if !surrounding_context.is_empty() {
+                        "$surrounding_context $step1"
+                    } else {
+                        step1.clone()
+                    }
+                    let ctx_tokens = extract_tokens(combined_ctx)
+                    for ct in move ctx_tokens {
+                        let f = fold_for_comparison(ct)
+                        if f.len() >= 2u64 && !contains_str(ctx_bag, f) {
+                            ctx_bag.push(move f)
+                        }
+                    }
+                }
+                let ctx_ok = false
+                for h in rule.context_hints_folded {
+                    if contains_str(ctx_bag, h) {
+                        ctx_ok = true
+                        break
+                    }
+                }
+                if !ctx_ok { continue }
             }
+
+            matched_len = rule.pattern_len
+            matched_repl = rule.replacement.clone()
+            preserve_case = rule.preserve_sentence_case
+            break
         }
 
         if matched_len > 0u64 {
-            let first_sp = spans[i].clone()
-            let last_sp = spans[i + matched_len - 1u64].clone()
+            let first_sp = spans[i]
+            let last_sp = spans[i + matched_len - 1u64]
             out.push_str(step1[cursor..first_sp.start])
             let starts_upper = match first_cp(first_sp.text) {
                 .Some(cp) => is_latin_upper(cp),
@@ -1232,6 +1273,16 @@ pub fn apply_preferred_spelling(text: str, snap: LexiconSnapshot, surrounding_co
     if !any_replaced { return move step1 }
     out.push_str(step1[cursor..step1.len()])
     try { out.to_str()? } catch { std.Malformed { .. } => step1 }
+}
+
+/// Applies compound-split rescue and word-boundary-safe preferred spelling / learned corrections.
+pub fn apply_preferred_spelling(text: str, snap: LexiconSnapshot, surrounding_context: str) -> str {
+    if text.trim().is_empty() { return text.clone() }
+    if snap.saved.is_empty() && snap.auto_corrections.is_empty() && snap.learned.is_empty() {
+        return text.clone()
+    }
+    let compiled = compile_lexicon(snap)
+    apply_preferred_spelling_compiled(text, compiled, surrounding_context)
 }
 
 pub fn extract_preserved_proper_words(snap: LexiconSnapshot) -> Vec<str> {
