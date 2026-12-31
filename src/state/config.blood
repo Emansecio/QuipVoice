@@ -50,6 +50,7 @@ pub struct FinalDictationPayload {
     pub prefix: str = ""
     pub suffix: str = ""
     pub app: str = ""
+    pub bundle: str = ""
 }
 
 @derive(std.Json)
@@ -98,19 +99,28 @@ priv fn upgrade_legacy_config_json(raw: str) -> str {
     "${head},\"hide_dock_on_close\":true}"
 }
 
-pub fn load_config(path: str) -> AppConfig needs { std.sys.Fs } {
+/// Loads AppConfig and returns `(cfg, needs_persist)` so startup skips rewriting `config.json` when already current.
+pub fn load_config_checked(path: str) -> (AppConfig, bool) needs { std.sys.Fs } {
     if !(std.sys.Fs.exists(path) ?? false) {
-        return AppConfig {}
+        return (AppConfig {}, true)
     }
     try {
         let raw = std.sys.Fs.read_text(path)?
-        let upgraded = upgrade_legacy_config_json(raw)
-        std.json.decode<AppConfig>(upgraded)?
+        let trimmed = raw.trim()
+        let upgraded = upgrade_legacy_config_json(trimmed)
+        let was_upgraded = upgraded != trimmed
+        let cfg = std.json.decode<AppConfig>(upgraded)?
+        (move cfg, was_upgraded)
     } catch {
-        std.sys.IoError { .. } => AppConfig {},
-        std.Malformed { .. } => AppConfig {},
-        std.json.Bad { .. } => AppConfig {},
+        std.sys.IoError { .. } => (AppConfig {}, false),
+        std.Malformed { .. } => (AppConfig {}, true),
+        std.json.Bad { .. } => (AppConfig {}, true),
     }
+}
+
+pub fn load_config(path: str) -> AppConfig needs { std.sys.Fs } {
+    let (cfg, _) = load_config_checked(path)
+    move cfg
 }
 
 pub fn save_config(path: str, cfg: AppConfig) needs { std.sys.Fs } {

@@ -113,6 +113,67 @@ priv fn is_hesitation_attach_punct(cp: u32) -> bool {
     cp == 44u32 || cp == 59u32 || cp == 45u32 || cp == 0x2026u32
 }
 
+priv fn is_tight_punct_byte(b: u8) -> bool {
+    b == 44u8 || b == 46u8 || b == 33u8 || b == 63u8 || b == 59u8 || b == 58u8
+}
+
+/// Single-pass space normalization + space-before-punctuation removal + duplicate comma collapse.
+priv fn normalize_and_tighten_punct(raw: str) -> str {
+    let norm = quip_voice.memory.normalize_spaces(raw)
+    let n = norm.len()
+    if n == 0u64 { return "" }
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    let prev_out: u8 = 0u8
+    let has_prev = false
+    while i < n {
+        let b = norm.byte(i)
+        if b == 32u8 && i + 1u64 < n && is_tight_punct_byte(norm.byte(i + 1u64)) {
+            i += 1u64
+            continue
+        }
+        if b == 44u8 && has_prev && prev_out == 44u8 {
+            i += 1u64
+            continue
+        }
+        out.push_byte(b)
+        prev_out = b
+        has_prev = true
+        i += 1u64
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => norm }
+}
+
+/// Extracts only the first word token in O(first_word_len) without tokenizing the entire transcript.
+priv fn extract_first_word(text: str) -> str {
+    let len = text.len()
+    let pos: u64 = 0u64
+    let in_word = false
+    let word_start: u64 = 0u64
+    let last_alnum_end: u64 = 0u64
+    while pos < len {
+        let dec = std.text.decode_char(text, pos)
+        let cp = dec.c
+        let next_pos = pos + dec.len
+        if !in_word {
+            if quip_voice.memory.is_letter_or_digit(cp) {
+                in_word = true
+                word_start = pos
+                last_alnum_end = next_pos
+            }
+        } else if quip_voice.memory.is_letter_or_digit(cp) {
+            last_alnum_end = next_pos
+        } else if !quip_voice.memory.is_word_inner_punct(cp) {
+            break
+        }
+        pos = next_pos
+    }
+    if in_word && last_alnum_end > word_start {
+        return text[word_start..last_alnum_end].clone()
+    }
+    ""
+}
+
 /// Token-aware PT-BR + EN hesitation and immediate function-word stutter cleanup.
 pub fn apply_filler_cleanup(raw: str) -> str {
     let trimmed = raw.trim()
@@ -235,14 +296,7 @@ pub fn apply_filler_cleanup(raw: str) -> str {
     }
 
     let built = try { out.to_str()? } catch { std.Malformed { .. } => trimmed.clone() }
-    let norm = quip_voice.memory.normalize_spaces(built)
-        .replace(" ,", ",")
-        .replace(" .", ".")
-        .replace(" !", "!")
-        .replace(" ?", "?")
-        .replace(" ;", ";")
-        .replace(" :", ":")
-        .replace(",,", ",")
+    let norm = normalize_and_tighten_punct(built)
     // Strip stray leading comma/semicolon left after removing an opening hesitation
     let res = norm.trim()
     if res.starts_with(",") || res.starts_with(";") {
@@ -287,9 +341,8 @@ pub fn format_for_delivery(
     }
 
     let cap_ctx = detect_cap_context(prefix_before_cursor)
-    let spans = quip_voice.memory.extract_word_spans(text)
-    if !spans.is_empty() {
-        let first_word = spans[0u64].text.clone()
+    let first_word = extract_first_word(text)
+    if !first_word.is_empty() {
         match cap_ctx {
             .SentenceStart => {
                 text = quip_voice.memory.capitalize_first(text)
@@ -302,11 +355,8 @@ pub fn format_for_delivery(
         }
     }
 
-    // Add natural leading/trailing space when splicing into existing text.
-    let last_prefix_cp: Option<u32> = .None
-    for cp in prefix_before_cursor.chars() {
-        last_prefix_cp = .Some(cp)
-    }
+    // Add natural leading/trailing space when splicing into existing text (O(1) boundary codepoint lookup).
+    let last_prefix_cp = quip_voice.memory.last_cp(prefix_before_cursor)
     let first_text_cp = quip_voice.memory.first_cp(text)
     let needs_leading_space = match (last_prefix_cp, first_text_cp) {
         (.Some(lp), .Some(ft)) => {
@@ -317,10 +367,7 @@ pub fn format_for_delivery(
         _ => false,
     }
 
-    let last_text_cp: Option<u32> = .None
-    for cp in text.chars() {
-        last_text_cp = .Some(cp)
-    }
+    let last_text_cp = quip_voice.memory.last_cp(text)
     let first_suffix_cp = quip_voice.memory.first_cp(suffix_after_cursor)
     let needs_trailing_space = match (last_text_cp, first_suffix_cp) {
         (.Some(lt), .Some(fs)) => {

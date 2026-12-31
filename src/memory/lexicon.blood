@@ -79,6 +79,12 @@ pub struct CompiledLexicon {
     pub has_any: bool = false
 }
 
+@derive(Copy, Eq)
+pub struct TranscriptLearnOutcome {
+    pub changed: bool = false
+    pub recompile_needed: bool = false
+}
+
 priv struct TokenHunk {
     wrong_tokens: Vec<str>
     right_tokens: Vec<str>
@@ -736,17 +742,19 @@ pub fn record_automatic_corrections(
     count_recorded
 }
 
-pub fn learn_from_transcript(
+pub fn learn_from_transcript_status(
     mut snap: LexiconSnapshot,
     transcript: str,
     target_bundle: str,
     now_ms: i64,
-) {
-    if transcript.trim().is_empty() { return }
+) -> TranscriptLearnOutcome {
+    if transcript.trim().is_empty() { return TranscriptLearnOutcome {} }
     let spans = extract_word_spans(transcript)
     let app_terms: Vec<str> = []
     let is_sentence_start = true
     let prev_end: u64 = 0u64
+    let changed = false
+    let recompile_needed = false
 
     for sp in move spans {
         if sp.start > prev_end {
@@ -799,22 +807,33 @@ pub fn learn_from_transcript(
                 let disp = if has_internal_upper(sp.text) {
                     sp.text.clone()
                 } else if has_internal_upper(prev.display_form) {
-                    prev.display_form
+                    prev.display_form.clone()
                 } else if !at_start && has_any_upper(sp.text) {
                     sp.text.clone()
                 } else {
-                    prev.display_form
+                    prev.display_form.clone()
                 }
-                let updated = LearnedWordStat {
-                    normalized_key: prev.normalized_key,
-                    display_form: move disp,
-                    count: if prev.count < 9999u64 { prev.count + 1u64 } else { 9999u64 },
-                    last_used_ms: now_ms,
+                let next_count = if prev.count < 9999u64 { prev.count + 1u64 } else { 9999u64 }
+                let disp_changed = disp != prev.display_form
+                if next_count != prev.count || disp_changed {
+                    changed = true
+                    if (prev.count < AUTO_LEARN_MIN_COUNT && next_count >= AUTO_LEARN_MIN_COUNT)
+                        || (next_count >= AUTO_LEARN_MIN_COUNT && disp_changed)
+                    {
+                        recompile_needed = true
+                    }
+                    let updated = LearnedWordStat {
+                        normalized_key: prev.normalized_key,
+                        display_form: move disp,
+                        count: next_count,
+                        last_used_ms: now_ms,
+                    }
+                    try { let _ = std.Vec.replace(mut snap.learned, i, move updated)? } catch { std.NotFound { .. } => () }
                 }
-                try { let _ = std.Vec.replace(mut snap.learned, i, move updated)? } catch { std.NotFound { .. } => () }
             }
             .None => {
                 if snap.learned.len() < MAX_LEARNED_STATS {
+                    changed = true
                     snap.learned.push(LearnedWordStat {
                         normalized_key: move key,
                         display_form: move prefer_display,
@@ -827,8 +846,8 @@ pub fn learn_from_transcript(
     }
 
     if !target_bundle.is_empty() && !app_terms.is_empty() {
-        let next_buckets: Vec<AppTermBucket> = []
         let merged_terms = app_terms
+        let same_as_head = !snap.app_buckets.is_empty() && snap.app_buckets[0u64].bundle == target_bundle
         for b in snap.app_buckets {
             if b.bundle == target_bundle {
                 for t in b.terms {
@@ -838,14 +857,40 @@ pub fn learn_from_transcript(
                 }
             }
         }
-        next_buckets.push(AppTermBucket { bundle: target_bundle.clone(), terms: move merged_terms })
-        for b in snap.app_buckets {
-            if b.bundle != target_bundle && next_buckets.len() < 8u64 {
-                next_buckets.push(b.clone())
+        if same_as_head && snap.app_buckets[0u64].terms.len() == merged_terms.len() {
+            let k: u64 = 0u64
+            while k < merged_terms.len() {
+                if snap.app_buckets[0u64].terms[k] != merged_terms[k] {
+                    same_as_head = false
+                    break
+                }
+                k += 1u64
             }
+        } else {
+            same_as_head = false
         }
-        snap.app_buckets = move next_buckets
+        if !same_as_head {
+            changed = true
+            let next_buckets: Vec<AppTermBucket> = []
+            next_buckets.push(AppTermBucket { bundle: target_bundle.clone(), terms: move merged_terms })
+            for b in snap.app_buckets {
+                if b.bundle != target_bundle && next_buckets.len() < 8u64 {
+                    next_buckets.push(b.clone())
+                }
+            }
+            snap.app_buckets = move next_buckets
+        }
     }
+    TranscriptLearnOutcome { changed, recompile_needed }
+}
+
+pub fn learn_from_transcript(
+    mut snap: LexiconSnapshot,
+    transcript: str,
+    target_bundle: str,
+    now_ms: i64,
+) {
+    let _ = learn_from_transcript_status(mut snap, transcript, target_bundle, now_ms)
 }
 
 /// Builds the 3-tier biasing payload passed to `tinyasr_session_set_context`.

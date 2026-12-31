@@ -222,6 +222,18 @@ pub fn first_cp(s: str) -> Option<u32> {
     .None
 }
 
+/// O(1) trailing UTF-8 codepoint decode (reads at most the last 4 bytes instead of scanning from index 0).
+pub fn last_cp(s: str) -> Option<u32> {
+    let n = s.len()
+    if n == 0u64 { return .None }
+    let pos = n - 1u64
+    while pos > 0u64 && (n - pos) < 4u64 && (s.byte(pos) & 0xC0u8) == 0x80u8 {
+        pos -= 1u64
+    }
+    let dec = std.text.decode_char(s, pos)
+    .Some(dec.c)
+}
+
 pub fn capitalize_first(s: str) -> str {
     let b = std.bytes.Bytes.with_capacity(s.len())
     let done = false

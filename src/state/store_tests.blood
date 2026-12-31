@@ -38,6 +38,16 @@ test "config and history roundtrip on disk" {
         assert upgraded.filler_cleanup
         assert upgraded.hide_dock_on_close
 
+        let (_, missing_needs_save) = load_config_checked(std.path.join(dir.path(), "missing.json"))
+        assert missing_needs_save
+        let (_, legacy_needs_save) = load_config_checked(legacy_p)
+        assert legacy_needs_save
+        let (_, current_needs_save) = load_config_checked(cfg_p)
+        assert !current_needs_save
+
+        let fin = parse_final_payload("{\"text\":\"teste\",\"lang\":\"PT\",\"dur_ms\":900,\"proc_ms\":40,\"rtf_x1000\":44,\"prefix\":\"\",\"suffix\":\"\",\"app\":\"Zed\",\"bundle\":\"dev.zed.Zed\"}")
+        assert fin.bundle == "dev.zed.Zed"
+
         let hist_p = std.path.join(dir.path(), "history.json")
         let vault = HistoryVault {}
         record_history(mut vault, "Olá Quip", 1000i64, "PT", 1200i64, 95i64, true, "Zed")

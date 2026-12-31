@@ -77,6 +77,7 @@ pub struct AppState {
     pub lexicon: quip_voice.memory.LexiconSnapshot = quip_voice.memory.LexiconSnapshot {}
     pub compiled_lexicon: quip_voice.memory.CompiledLexicon = quip_voice.memory.CompiledLexicon {}
     pub mics: Vec<quip_voice.state.MicDevice> = []
+    pub mics_loaded: bool = false
     pub engine: quip_voice.state.EngineStatus = quip_voice.state.EngineStatus {}
     pub perms: quip_voice.platform.Permissions = quip_voice.platform.Permissions {}
     pub catalog: Vec<quip_voice.state.ModelPackInfo> = []
@@ -161,6 +162,7 @@ priv fn refresh_mics_list(mut s: AppState) needs { quip_voice.platform.BridgeSys
         quip_voice.platform.list_mics_into(mut s.poll_buf)
     }
     s.mics = quip_voice.state.parse_mics(raw)
+    s.mics_loaded = true
 }
 
 pub fn persist_config(s: AppState) needs { std.sys.Fs } {
@@ -191,7 +193,7 @@ pub fn init_app_state(
     let data = quip_voice.state.app_data_dir(home)
     let models = quip_voice.state.models_dir(home)
 
-    let cfg = quip_voice.state.load_config(quip_voice.state.config_path(home))
+    let (cfg, cfg_needs_persist) = quip_voice.state.load_config_checked(quip_voice.state.config_path(home))
     let hist = quip_voice.state.load_history(quip_voice.state.history_path(home))
     let lex = quip_voice.memory.load_lexicon(quip_voice.state.lexicon_path(home))
     let compiled = quip_voice.memory.compile_lexicon(lex)
@@ -242,16 +244,19 @@ pub fn init_app_state(
     s.poll_buf = quip_voice.platform.alloc_poll_buf()
     s.wake_fd = quip_voice.platform.wake_fd()
     s.perms = quip_voice.platform.read_permissions()
-    refresh_mics_list(mut s)
-    refresh_engine_status(mut s)
+    if s.main_visible {
+        refresh_mics_list(mut s)
+        refresh_engine_status(mut s)
+    }
     let (ox, oy) = quip_voice.platform.overlay_origin(118.0, 30.0)
     s.overlay_x = ox
     s.overlay_y = oy
     quip_voice.platform.set_dock_visible(s.main_visible || !s.config.hide_dock_on_close)
     quip_voice.platform.set_mic(s.config.selected_mic_uid)
     sync_asr_config_to_bridge(mut s)
-    // Persist upgraded defaults (e.g. hide_dock_on_close) once on startup so config.json stays current.
-    persist_config(s)
+    if cfg_needs_persist {
+        persist_config(s)
+    }
     // Prewarm TinyASR so the very first Option hold streams with zero cold-load latency.
     quip_voice.platform.prewarm_asr()
     move s
@@ -323,9 +328,19 @@ priv fn handle_bridge_event(mut s: AppState, ev: quip_voice.platform.BridgeEvent
             persist_history(s)
 
             if s.config.auto_learn_memory {
-                let fctx = quip_voice.state.parse_focused_context(quip_voice.platform.focused_context_into(mut s.poll_buf))
-                quip_voice.memory.learn_from_transcript(mut s.lexicon, vault_text, fctx.bundle, now)
-                refresh_compiled_lexicon_and_persist(mut s)
+                let target_bundle = if !fin.bundle.is_empty() {
+                    fin.bundle
+                } else {
+                    quip_voice.state.parse_focused_context(quip_voice.platform.focused_context_into(mut s.poll_buf)).bundle
+                }
+                let outcome = quip_voice.memory.learn_from_transcript_status(mut s.lexicon, vault_text, target_bundle, now)
+                if outcome.recompile_needed {
+                    s.compiled_lexicon = quip_voice.memory.compile_lexicon(s.lexicon)
+                }
+                if outcome.changed {
+                    persist_lexicon(s)
+                    sync_bias_to_bridge(mut s)
+                }
             }
 
             s.phase = .Delivered
@@ -334,7 +349,9 @@ priv fn handle_bridge_event(mut s: AppState, ev: quip_voice.platform.BridgeEvent
             s.overlay_seq += 1u64
             cmds.after(std.time.millis(650i64), Msg.DismissOverlay)
         }
-        refresh_engine_status(mut s)
+        if s.main_visible {
+            refresh_engine_status(mut s)
+        }
     } else if ev.kind == quip_voice.platform.EV_CORRECTION_OBSERVED {
         if s.config.auto_learn_memory {
             let corr = quip_voice.state.parse_correction_payload(ev.payload)
@@ -355,13 +372,18 @@ priv fn handle_bridge_event(mut s: AppState, ev: quip_voice.platform.BridgeEvent
         s.main_visible = true
         quip_voice.platform.set_dock_visible(true)
         s.perms = quip_voice.platform.read_permissions()
+        if !s.mics_loaded {
+            refresh_mics_list(mut s)
+        }
         refresh_engine_status(mut s)
         quip_voice.platform.activate_app()
     } else if ev.kind == quip_voice.platform.EV_TRAY_QUIT {
         s.should_quit = true
         cmds.quit()
     } else if ev.kind == quip_voice.platform.EV_ENGINE_STATE {
-        refresh_engine_status(mut s)
+        if s.main_visible {
+            refresh_engine_status(mut s)
+        }
     } else if ev.kind == quip_voice.platform.EV_MODEL_DOWNLOAD {
         let dl = quip_voice.state.parse_download_payload(ev.payload)
         if dl.status == "downloading" {
@@ -584,6 +606,10 @@ pub fn update_state(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>)
         .ShowMainWindow => {
             s.main_visible = true
             quip_voice.platform.set_dock_visible(true)
+            if !s.mics_loaded {
+                refresh_mics_list(mut s)
+            }
+            refresh_engine_status(mut s)
             quip_voice.platform.activate_app()
         }
         .RelaunchApp => {

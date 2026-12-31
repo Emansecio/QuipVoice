@@ -145,3 +145,31 @@ test "zero-alloc text helpers and compiled lexicon match reference behavior" {
     )
     assert out_no_ctx == "comprei um hub usb novo"
 }
+
+test "last_cp and incremental learn_from_transcript_status avoid redundant recompiles" {
+    assert last_cp("") == .None
+    assert last_cp("abc") == .Some(99u32)
+    assert last_cp("café") == .Some(0x00E9u32)
+    assert last_cp("espera…") == .Some(0x2026u32)
+
+    let snap = LexiconSnapshot {}
+    // Stopwords-only transcript produces zero lexicon mutation and zero recompile.
+    let r0 = learn_from_transcript_status(mut snap, "Tudo certo, obrigado, vamos falar amanha", "", 1000i64)
+    assert !r0.changed
+    assert !r0.recompile_needed
+
+    // 1st sight of rare/proper term mutates stats/bucket (count=1) without needing compound recompile.
+    let r1 = learn_from_transcript_status(mut snap, "Usando Bloodshot hoje", "dev.zed.Zed", 1001i64)
+    assert r1.changed
+    assert !r1.recompile_needed
+
+    // 2nd sight crosses AUTO_LEARN_MIN_COUNT (2), triggering compound table recompile.
+    let r2 = learn_from_transcript_status(mut snap, "Usando Bloodshot agora", "dev.zed.Zed", 1002i64)
+    assert r2.changed
+    assert r2.recompile_needed
+
+    // 3rd sight with identical display form updates count only without recompile.
+    let r3 = learn_from_transcript_status(mut snap, "Usando Bloodshot sempre", "dev.zed.Zed", 1003i64)
+    assert r3.changed
+    assert !r3.recompile_needed
+}
