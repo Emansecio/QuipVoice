@@ -23,10 +23,9 @@ for arg in "$@"; do
     esac
 done
 
-echo "==> Checking & building Quip Voice (Blood release)..."
+echo "==> Checking & building Quip Voice (Blood release, -O3 + ThinLTO)..."
 cd "$ROOT"
-blood check
-blood build quip_voice.main --release -o "$BIN_OUT"
+blood build quip_voice.main --release --opt 3 --lto thin -o "$BIN_OUT"
 
 # Detect live instance state (window open vs closed in menu-bar Accessory mode) and stop cleanly
 # BEFORE replacing & re-signing the Mach-O binary on Apple Silicon.
@@ -76,9 +75,9 @@ cat > "$APP_DIR/Contents/Info.plist" <<'PLIST'
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>0.2.2</string>
+    <string>0.2.3</string>
     <key>CFBundleVersion</key>
-    <string>4</string>
+    <string>5</string>
     <key>LSMinimumSystemVersion</key>
     <string>15.0</string>
     <key>NSHighResolutionCapable</key>

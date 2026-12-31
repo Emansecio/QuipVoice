@@ -47,6 +47,12 @@ test "config and history roundtrip on disk" {
 
         let fin = parse_final_payload("{\"text\":\"teste\",\"lang\":\"PT\",\"dur_ms\":900,\"proc_ms\":40,\"rtf_x1000\":44,\"prefix\":\"\",\"suffix\":\"\",\"app\":\"Zed\",\"bundle\":\"dev.zed.Zed\"}")
         assert fin.bundle == "dev.zed.Zed"
+        let fin_compact = parse_final_payload("{\"text\":\"ok\",\"lang\":\"PT\",\"dur_ms\":500,\"proc_ms\":25,\"prefix\":\"\",\"suffix\":\"\",\"app\":\"Zed\",\"bundle\":\"dev.zed.Zed\"}")
+        assert fin_compact.text == "ok"
+        assert fin_compact.rtf_x1000 == 0i64
+        let dl = parse_download_payload("{\"pack\":\"fr-de\",\"status\":\"done\",\"tx_bytes\":180,\"rx_bytes\":1024,\"proto\":\"h2\"}")
+        assert dl.pack == "fr-de"
+        assert dl.status == "done"
 
         let hist_p = std.path.join(dir.path(), "history.json")
         let vault = HistoryVault {}

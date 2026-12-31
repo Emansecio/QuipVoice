@@ -61,6 +61,7 @@ pub enum Msg {
     ClearToast
     HideMainWindow
     ShowMainWindow
+    FlushPendingPersistence
     RelaunchApp
     QuitApp
 }
@@ -103,6 +104,9 @@ pub struct AppState {
     pub should_quit: bool = false
     pub preview_only: bool = false
     pub headless_render: bool = false
+    pub dirty_history: bool = false
+    pub dirty_lexicon: bool = false
+    pub persist_scheduled: bool = false
 }
 
 pub fn set_toast(mut s: AppState, text: str, is_error: bool, mut cmds: ui.Cmds<Msg>) {
@@ -178,6 +182,25 @@ pub fn persist_history(s: AppState) needs { std.sys.Fs } {
 pub fn persist_lexicon(s: AppState) needs { std.sys.Fs } {
     let p = quip_voice.state.lexicon_path(s.home_dir)
     quip_voice.memory.save_lexicon(p, s.lexicon)
+}
+
+priv fn flush_pending_persistence(mut s: AppState) needs { std.sys.Fs } {
+    s.persist_scheduled = false
+    if s.dirty_history {
+        s.dirty_history = false
+        persist_history(s)
+    }
+    if s.dirty_lexicon {
+        s.dirty_lexicon = false
+        persist_lexicon(s)
+    }
+}
+
+priv fn schedule_persistence(mut s: AppState, mut cmds: ui.Cmds<Msg>) {
+    if !s.persist_scheduled {
+        s.persist_scheduled = true
+        cmds.after(std.time.millis(250i64), Msg.FlushPendingPersistence)
+    }
 }
 
 pub fn init_app_state(
@@ -315,6 +338,12 @@ priv fn handle_bridge_event(mut s: AppState, ev: quip_voice.platform.BridgeEvent
             let pasted = res.mode == quip_voice.platform.DELIVER_PASTED
             let now = quip_voice.platform.now_ms()
             let vault_text = quip_voice.memory.capitalize_first(trimmed)
+            s.phase = .Delivered
+            s.live_preview = vault_text.clone()
+            s.overlay_status = if pasted { "Colado" } else { "Cmd+V" }
+            s.overlay_seq += 1u64
+            cmds.after(std.time.millis(650i64), Msg.DismissOverlay)
+
             quip_voice.state.record_history(
                 mut s.history,
                 vault_text,
@@ -325,7 +354,7 @@ priv fn handle_bridge_event(mut s: AppState, ev: quip_voice.platform.BridgeEvent
                 pasted,
                 res.app_label,
             )
-            persist_history(s)
+            s.dirty_history = true
 
             if s.config.auto_learn_memory {
                 let target_bundle = if !fin.bundle.is_empty() {
@@ -338,16 +367,11 @@ priv fn handle_bridge_event(mut s: AppState, ev: quip_voice.platform.BridgeEvent
                     s.compiled_lexicon = quip_voice.memory.compile_lexicon(s.lexicon)
                 }
                 if outcome.changed {
-                    persist_lexicon(s)
+                    s.dirty_lexicon = true
                     sync_bias_to_bridge(mut s)
                 }
             }
-
-            s.phase = .Delivered
-            s.live_preview = move vault_text
-            s.overlay_status = if pasted { "Colado" } else { "Cmd+V" }
-            s.overlay_seq += 1u64
-            cmds.after(std.time.millis(650i64), Msg.DismissOverlay)
+            schedule_persistence(mut s, mut cmds)
         }
         if s.main_visible {
             refresh_engine_status(mut s)
@@ -378,6 +402,7 @@ priv fn handle_bridge_event(mut s: AppState, ev: quip_voice.platform.BridgeEvent
         refresh_engine_status(mut s)
         quip_voice.platform.activate_app()
     } else if ev.kind == quip_voice.platform.EV_TRAY_QUIT {
+        flush_pending_persistence(mut s)
         s.should_quit = true
         cmds.quit()
     } else if ev.kind == quip_voice.platform.EV_ENGINE_STATE {
@@ -597,6 +622,7 @@ pub fn update_state(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>)
             s.toast_text = ""
         }
         .HideMainWindow => {
+            flush_pending_persistence(mut s)
             s.main_visible = false
             if s.config.hide_dock_on_close {
                 quip_voice.platform.set_dock_visible(false)
@@ -612,10 +638,15 @@ pub fn update_state(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>)
             refresh_engine_status(mut s)
             quip_voice.platform.activate_app()
         }
+        .FlushPendingPersistence => {
+            flush_pending_persistence(mut s)
+        }
         .RelaunchApp => {
+            flush_pending_persistence(mut s)
             quip_voice.platform.relaunch_app()
         }
         .QuitApp => {
+            flush_pending_persistence(mut s)
             s.should_quit = true
             cmds.quit()
         }

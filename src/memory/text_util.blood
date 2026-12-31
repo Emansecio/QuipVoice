@@ -119,16 +119,18 @@ pub fn contains_lower(haystack: str, needle_lower: str) -> bool {
     if nl == 0u64 { return true }
     let hl = haystack.len()
     if nl > hl { return false }
+    let hb_all: [u8] = haystack
+    let nb_all: [u8] = needle_lower
     let limit = hl - nl
     let start: u64 = 0u64
     while start <= limit {
         // Only test valid UTF-8 codepoint boundaries.
-        if (haystack.byte(start) & 0xC0u8) != 0x80u8 {
+        if (hb_all[start] & 0xC0u8) != 0x80u8 {
             let k: u64 = 0u64
             let ok = true
             while k < nl {
-                let hb = haystack.byte(start + k)
-                let nb = needle_lower.byte(k)
+                let hb = hb_all[start + k]
+                let nb = nb_all[k]
                 if hb < 128u8 && nb < 128u8 {
                     let lh = if hb >= 65u8 && hb <= 90u8 { hb + 32u8 } else { hb }
                     if lh != nb { ok = false; break }
@@ -354,9 +356,19 @@ pub fn extract_tokens(text: str) -> Vec<str> {
     move out
 }
 
+priv fn ascii_bit(c: u8) -> u32 {
+    if c >= 97u8 && c <= 122u8 {
+        1u32 << (c - 97u8).to_u32()
+    } else {
+        0u32
+    }
+}
+
 priv fn replace_ascii_in_place(mut buf: Vec<u8>, len: u64, pat: str, rep: str) -> u64 {
-    let plen = pat.len()
-    let rlen = rep.len()
+    let pb: [u8] = pat
+    let rb: [u8] = rep
+    let plen = pb.len()
+    let rlen = rb.len()
     if plen == 0u64 || len < plen { return len }
     let read: u64 = 0u64
     let write: u64 = 0u64
@@ -365,7 +377,7 @@ priv fn replace_ascii_in_place(mut buf: Vec<u8>, len: u64, pat: str, rep: str) -
             let matched = true
             let k: u64 = 0u64
             while k < plen {
-                if buf[read + k] != pat.byte(k) {
+                if buf[read + k] != pb[k] {
                     matched = false
                     break
                 }
@@ -374,7 +386,7 @@ priv fn replace_ascii_in_place(mut buf: Vec<u8>, len: u64, pat: str, rep: str) -
             if matched {
                 let r: u64 = 0u64
                 while r < rlen {
-                    buf[write + r] = rep.byte(r)
+                    buf[write + r] = rb[r]
                     r += 1u64
                 }
                 write += rlen
@@ -389,45 +401,127 @@ priv fn replace_ascii_in_place(mut buf: Vec<u8>, len: u64, pat: str, rep: str) -
     write
 }
 
-/// PT-BR + EN phonetic key matching HexDroid's PersonalLexiconLogic.phoneticKey (single-buffer in-place).
+/// PT-BR + EN phonetic key matching HexDroid's PersonalLexiconLogic.phoneticKey (single-buffer in-place, bitmask-pruned).
 pub fn phonetic_key(folded: str) -> str {
-    let flen = folded.len()
+    let fb: [u8] = folded
+    let flen = fb.len()
     if flen == 0u64 { return "" }
     let buf: Vec<u8> = Vec.with_capacity(flen)
+    let mask: u32 = 0u32
     let idx: u64 = 0u64
     while idx < flen {
-        buf.push(folded.byte(idx))
+        let ch = fb[idx]
+        buf.push(ch)
+        mask = mask | ascii_bit(ch)
         idx += 1u64
     }
     let len = flen
-    len = replace_ascii_in_place(mut buf, len, "tion", "x")
-    len = replace_ascii_in_place(mut buf, len, "ph", "f")
-    len = replace_ascii_in_place(mut buf, len, "qu", "k")
-    len = replace_ascii_in_place(mut buf, len, "ck", "k")
-    len = replace_ascii_in_place(mut buf, len, "ch", "x")
-    len = replace_ascii_in_place(mut buf, len, "sh", "x")
-    len = replace_ascii_in_place(mut buf, len, "lh", "l")
-    len = replace_ascii_in_place(mut buf, len, "nh", "n")
-    len = replace_ascii_in_place(mut buf, len, "ss", "s")
-    len = replace_ascii_in_place(mut buf, len, "sc", "s")
-    len = replace_ascii_in_place(mut buf, len, "xc", "s")
-    len = replace_ascii_in_place(mut buf, len, "ce", "se")
-    len = replace_ascii_in_place(mut buf, len, "ci", "si")
-    len = replace_ascii_in_place(mut buf, len, "ge", "je")
-    len = replace_ascii_in_place(mut buf, len, "gi", "ji")
-    len = replace_ascii_in_place(mut buf, len, "gue", "ge")
-    len = replace_ascii_in_place(mut buf, len, "gui", "gi")
-    len = replace_ascii_in_place(mut buf, len, "au", "o")
-    len = replace_ascii_in_place(mut buf, len, "ou", "o")
-    len = replace_ascii_in_place(mut buf, len, "ai", "e")
-    len = replace_ascii_in_place(mut buf, len, "ei", "e")
-    len = replace_ascii_in_place(mut buf, len, "th", "t")
-    len = replace_ascii_in_place(mut buf, len, "y", "i")
-    len = replace_ascii_in_place(mut buf, len, "w", "v")
-    len = replace_ascii_in_place(mut buf, len, "z", "s")
-    len = replace_ascii_in_place(mut buf, len, "j", "g")
-    len = replace_ascii_in_place(mut buf, len, "c", "k")
-    len = replace_ascii_in_place(mut buf, len, "h", "")
+    let need_tion = (mask & (ascii_bit(116u8) | ascii_bit(105u8) | ascii_bit(111u8) | ascii_bit(110u8)))
+    if need_tion == (ascii_bit(116u8) | ascii_bit(105u8) | ascii_bit(111u8) | ascii_bit(110u8)) {
+        len = replace_ascii_in_place(mut buf, len, "tion", "x")
+        mask = mask | ascii_bit(120u8)
+    }
+    let has_h = (mask & ascii_bit(104u8)) != 0u32
+    if has_h && (mask & ascii_bit(112u8)) != 0u32 {
+        len = replace_ascii_in_place(mut buf, len, "ph", "f")
+        mask = mask | ascii_bit(102u8)
+    }
+    if (mask & (ascii_bit(113u8) | ascii_bit(117u8))) == (ascii_bit(113u8) | ascii_bit(117u8)) {
+        len = replace_ascii_in_place(mut buf, len, "qu", "k")
+        mask = mask | ascii_bit(107u8)
+    }
+    let has_c = (mask & ascii_bit(99u8)) != 0u32
+    if has_c && (mask & ascii_bit(107u8)) != 0u32 {
+        len = replace_ascii_in_place(mut buf, len, "ck", "k")
+    }
+    if has_h && has_c {
+        len = replace_ascii_in_place(mut buf, len, "ch", "x")
+        mask = mask | ascii_bit(120u8)
+    }
+    if has_h && (mask & ascii_bit(115u8)) != 0u32 {
+        len = replace_ascii_in_place(mut buf, len, "sh", "x")
+        mask = mask | ascii_bit(120u8)
+    }
+    if has_h && (mask & ascii_bit(108u8)) != 0u32 {
+        len = replace_ascii_in_place(mut buf, len, "lh", "l")
+    }
+    if has_h && (mask & ascii_bit(110u8)) != 0u32 {
+        len = replace_ascii_in_place(mut buf, len, "nh", "n")
+    }
+    if (mask & ascii_bit(115u8)) != 0u32 {
+        len = replace_ascii_in_place(mut buf, len, "ss", "s")
+    }
+    if has_c && (mask & ascii_bit(115u8)) != 0u32 {
+        len = replace_ascii_in_place(mut buf, len, "sc", "s")
+    }
+    if has_c && (mask & ascii_bit(120u8)) != 0u32 {
+        len = replace_ascii_in_place(mut buf, len, "xc", "s")
+        mask = mask | ascii_bit(115u8)
+    }
+    if has_c && (mask & ascii_bit(101u8)) != 0u32 {
+        len = replace_ascii_in_place(mut buf, len, "ce", "se")
+        mask = mask | ascii_bit(115u8)
+    }
+    if has_c && (mask & ascii_bit(105u8)) != 0u32 {
+        len = replace_ascii_in_place(mut buf, len, "ci", "si")
+        mask = mask | ascii_bit(115u8)
+    }
+    let has_g = (mask & ascii_bit(103u8)) != 0u32
+    if has_g && (mask & ascii_bit(101u8)) != 0u32 {
+        len = replace_ascii_in_place(mut buf, len, "ge", "je")
+        mask = mask | ascii_bit(106u8)
+    }
+    if has_g && (mask & ascii_bit(105u8)) != 0u32 {
+        len = replace_ascii_in_place(mut buf, len, "gi", "ji")
+        mask = mask | ascii_bit(106u8)
+    }
+    if has_g && (mask & ascii_bit(117u8)) != 0u32 {
+        if (mask & ascii_bit(101u8)) != 0u32 {
+            len = replace_ascii_in_place(mut buf, len, "gue", "ge")
+        }
+        if (mask & ascii_bit(105u8)) != 0u32 {
+            len = replace_ascii_in_place(mut buf, len, "gui", "gi")
+        }
+    }
+    if (mask & ascii_bit(117u8)) != 0u32 {
+        if (mask & ascii_bit(97u8)) != 0u32 {
+            len = replace_ascii_in_place(mut buf, len, "au", "o")
+            mask = mask | ascii_bit(111u8)
+        }
+        if (mask & ascii_bit(111u8)) != 0u32 {
+            len = replace_ascii_in_place(mut buf, len, "ou", "o")
+        }
+    }
+    if (mask & ascii_bit(105u8)) != 0u32 {
+        if (mask & ascii_bit(97u8)) != 0u32 {
+            len = replace_ascii_in_place(mut buf, len, "ai", "e")
+            mask = mask | ascii_bit(101u8)
+        }
+        if (mask & ascii_bit(101u8)) != 0u32 {
+            len = replace_ascii_in_place(mut buf, len, "ei", "e")
+        }
+    }
+    if has_h && (mask & ascii_bit(116u8)) != 0u32 {
+        len = replace_ascii_in_place(mut buf, len, "th", "t")
+    }
+    if (mask & ascii_bit(121u8)) != 0u32 {
+        len = replace_ascii_in_place(mut buf, len, "y", "i")
+    }
+    if (mask & ascii_bit(119u8)) != 0u32 {
+        len = replace_ascii_in_place(mut buf, len, "w", "v")
+    }
+    if (mask & ascii_bit(122u8)) != 0u32 {
+        len = replace_ascii_in_place(mut buf, len, "z", "s")
+    }
+    if (mask & ascii_bit(106u8)) != 0u32 {
+        len = replace_ascii_in_place(mut buf, len, "j", "g")
+    }
+    if has_c {
+        len = replace_ascii_in_place(mut buf, len, "c", "k")
+    }
+    if has_h {
+        len = replace_ascii_in_place(mut buf, len, "h", "")
+    }
     if len >= 5u64 && buf[len - 1u64] == 101u8 {
         len -= 1u64
     }
@@ -448,10 +542,13 @@ pub fn phonetic_key(folded: str) -> str {
     try { std.text.from_utf8_slice(slice)? } catch { std.Malformed { .. } => "" }
 }
 
+@overflow(wrap)
 pub fn levenshtein_ascii(a: str, b: str) -> u64 {
     if a == b { return 0u64 }
-    let la = a.len()
-    let lb = b.len()
+    let ab: [u8] = a
+    let bb: [u8] = b
+    let la = ab.len()
+    let lb = bb.len()
     if la == 0u64 { return lb }
     if lb == 0u64 { return la }
     if la < lb { return levenshtein_ascii(b, a) }
@@ -467,11 +564,11 @@ pub fn levenshtein_ascii(a: str, b: str) -> u64 {
     while i <= la {
         let prev_diag = row[0u64]
         row[0u64] = i
-        let ca = a.byte(i - 1u64)
+        let ca = ab[i - 1u64]
         let k: u64 = 1u64
         while k <= lb {
             let old_row_k = row[k]
-            let cost: u64 = if ca == b.byte(k - 1u64) { 0u64 } else { 1u64 }
+            let cost: u64 = if ca == bb[k - 1u64] { 0u64 } else { 1u64 }
             let del = old_row_k + 1u64
             let ins = row[k - 1u64] + 1u64
             let sub = prev_diag + cost

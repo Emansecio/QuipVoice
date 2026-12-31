@@ -104,7 +104,7 @@ priv fn is_stutter_dedup_word(lo: str) -> bool {
         "o" | "a" | "os" | "as" | "um" | "uma" | "de" | "do" | "da" | "dos" | "das"
         | "no" | "na" | "nos" | "nas" | "em" | "por" | "para" | "pra" | "com"
         | "que" | "eu" | "se" | "me" | "te" | "é" | "e" | "ou" | "mas"
-        | "the" | "to" | "of" | "in" | "and" | "is" | "a" | "an" | "i" | "we" | "it" => true,
+        | "the" | "to" | "of" | "in" | "and" | "is" | "an" | "i" | "we" | "it" => true,
         _ => false,
     }
 }
@@ -334,7 +334,7 @@ pub fn format_for_delivery(
         suffix_has_lower = quip_voice.memory.is_latin_lower(cp)
         break
     }
-    if suffix_has_lower && text.ends_with(".") && !text.ends_with("..") {
+    if suffix_has_lower && text.len() >= 1u64 && text.ends_with(".") && !text.ends_with("..") {
         let cut = text.len() - 1u64
         text = text[0u64..cut].trim()
         if text.is_empty() { return "" }
