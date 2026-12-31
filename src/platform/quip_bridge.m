@@ -524,29 +524,70 @@ static BOOL               g_opt_combo_aborted = NO;
 @interface QuipTrayTarget : NSObject
 - (void)openMainWindow:(id)sender;
 - (void)quitApp:(id)sender;
-@end
-
-@implementation QuipTrayTarget
-- (void)openMainWindow:(id)sender {
-    (void)sender;
-    quip_push_event(QUIP_EV_TRAY_SHOW, @"");
-    [NSApp activateIgnoringOtherApps:YES];
-}
-- (void)quitApp:(id)sender {
-    (void)sender;
-    quip_log("trayQuit -> terminating app");
-    [NSApp terminate:nil];
-}
+- (void)onAppDidBecomeActive:(NSNotification *)note;
 @end
 
 static NSStatusItem   *g_status_item = nil;
 static QuipTrayTarget *g_tray_target = nil;
+static NSImage        *g_dock_icon_img = nil;
 static NSImage        *g_tray_img_idle = nil;
 static NSImage        *g_tray_img_rec = nil;
 static NSImage        *g_tray_img_busy = nil;
 static NSSound        *g_snd_start = nil;
 static NSSound        *g_snd_done = nil;
 static NSSound        *g_snd_cancel = nil;
+static BOOL            g_want_dock_visible = YES;
+static double          g_dock_hidden_since_sec = 0.0;
+
+static void quip_apply_dock_visibility_on_main(BOOL visible) {
+    BOOL wasHidden = !g_want_dock_visible;
+    g_want_dock_visible = visible;
+    if (visible) {
+        if (wasHidden || [NSApp activationPolicy] != NSApplicationActivationPolicyRegular) {
+            [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
+            if (g_dock_icon_img) {
+                [NSApp setApplicationIconImage:g_dock_icon_img];
+            }
+            quip_log("dock_policy -> Regular (active in Dock)");
+        }
+    } else {
+        g_dock_hidden_since_sec = quip_monotonic_sec();
+        // Wait 25ms so Runner closes Main NSWindow first, then switch to Accessory (removes Dock active dot & Cmd+Tab).
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 25 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+            if (!g_want_dock_visible && [NSApp activationPolicy] != NSApplicationActivationPolicyAccessory) {
+                g_dock_hidden_since_sec = quip_monotonic_sec();
+                [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
+                quip_log("dock_policy -> Accessory (closed in Dock, active in menu bar)");
+            }
+        });
+    }
+}
+
+static void quip_restore_dock_and_show_main_on_main(const char *source) {
+    quip_log("reopen_main (%s)", source);
+    quip_apply_dock_visibility_on_main(YES);
+    quip_push_event(QUIP_EV_TRAY_SHOW, @"");
+    [NSApp activateIgnoringOtherApps:YES];
+}
+
+@implementation QuipTrayTarget
+- (void)openMainWindow:(id)sender {
+    (void)sender;
+    quip_restore_dock_and_show_main_on_main("tray_menu");
+}
+- (void)quitApp:(id)sender {
+    (void)sender;
+    quip_log("trayQuit -> terminating app");
+    [NSApp terminate:nil];
+}
+- (void)onAppDidBecomeActive:(NSNotification *)note {
+    (void)note;
+    // Clicking the pinned Dock icon or Spotlight/Finder while closed in Accessory mode activates NSApp.
+    if (!g_want_dock_visible && (quip_monotonic_sec() - g_dock_hidden_since_sec) > 0.35) {
+        quip_restore_dock_and_show_main_on_main("dock_activate");
+    }
+}
+@end
 
 // Forward declarations
 static void quip_start_audio_capture_internal(void);
@@ -2049,7 +2090,7 @@ static void quip_swizzled_cmd_quit(id self, SEL _cmd, id sender) {
 
 static BOOL quip_swizzled_should_reopen(id self, SEL _cmd, NSApplication *sender, BOOL flag) {
     (void)self; (void)_cmd; (void)sender; (void)flag;
-    quip_push_event(QUIP_EV_TRAY_SHOW, @"");
+    quip_restore_dock_and_show_main_on_main("app_reopen");
     return YES;
 }
 
@@ -2096,6 +2137,7 @@ static void quip_setup_menu_bar(void) {
                           operation:NSCompositingOperationSourceOver
                            fraction:1.0];
                     [dockIcon unlockFocus];
+                    g_dock_icon_img = dockIcon;
                     [NSApp setApplicationIconImage:dockIcon];
                     quip_log("app_icon loaded (128pt compact) from %s", iconPath.UTF8String);
                 }
@@ -2124,6 +2166,15 @@ static void quip_setup_menu_bar(void) {
         }
 
         g_tray_target = [[QuipTrayTarget alloc] init];
+        [[NSNotificationCenter defaultCenter]
+            addObserver:g_tray_target
+               selector:@selector(onAppDidBecomeActive:)
+                   name:NSApplicationDidBecomeActiveNotification
+                 object:NSApp];
+
+        if (!g_want_dock_visible) {
+            quip_apply_dock_visibility_on_main(NO);
+        }
         g_status_item = [[NSStatusBar systemStatusBar] statusItemWithLength:NSVariableStatusItemLength];
         if (g_status_item.button) {
             if (g_tray_img_idle) {
@@ -2729,6 +2780,17 @@ void quip_bridge_set_tray_state(int32_t state) {
         }
         if (img) g_status_item.button.image = img;
     });
+}
+
+void quip_bridge_set_dock_visible(int32_t visible) {
+    BOOL want = (visible != 0);
+    if ([NSThread isMainThread]) {
+        quip_apply_dock_visibility_on_main(want);
+    } else {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            quip_apply_dock_visibility_on_main(want);
+        });
+    }
 }
 
 void quip_bridge_reveal_path(const uint8_t *path, size_t path_len) {

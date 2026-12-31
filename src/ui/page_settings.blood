@@ -188,6 +188,16 @@ pub fn draw_settings_page(s: AppState, mut v: ui.View<Msg>) {
                 Msg.ToggleOverlay,
             )
 
+            draw_divider(mut v, "pr_div_dock")
+            draw_toggle_row(
+                mut v,
+                "tg_dock_close",
+                "Ocultar ativo no Dock ao fechar a janela",
+                "Apaga o indicador de aberto no Dock e no Cmd+Tab ao fechar a janela, mantendo o ícone no topo ativo.",
+                s.config.hide_dock_on_close,
+                Msg.ToggleHideDockOnClose,
+            )
+
             draw_divider(mut v, "pr_div2")
             draw_toggle_row(
                 mut v,

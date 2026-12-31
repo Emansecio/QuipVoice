@@ -40,6 +40,7 @@ pub extern service BridgeSys {
     fn deliver_text(text: [u8], auto_watch: i32, mut out_app: [u8]) -> u64 = "quip_bridge_deliver_text"
     fn copy_clipboard(text: [u8]) = "quip_bridge_copy_clipboard"
     fn set_tray_state(state: i32) = "quip_bridge_set_tray_state"
+    fn set_dock_visible(visible: i32) = "quip_bridge_set_dock_visible"
     fn reveal_path(path: [u8]) = "quip_bridge_reveal_path"
     fn activate_app() = "quip_bridge_activate_app"
     fn play_cue(kind: i32) = "quip_bridge_play_cue"
@@ -237,6 +238,10 @@ pub fn deliver_text(text: str, auto_watch: bool) -> DeliverResult needs { Bridge
 pub fn copy_clipboard(text: str) needs { BridgeSys } {
     let t = std.bytes.of_str(text)
     BridgeSys.copy_clipboard(t.view_of())
+}
+
+pub fn set_dock_visible(visible: bool) needs { BridgeSys } {
+    BridgeSys.set_dock_visible(if visible { 1i32 } else { 0i32 })
 }
 
 pub fn reveal_path(path: str) needs { BridgeSys } {

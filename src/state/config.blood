@@ -6,6 +6,7 @@ pub struct AppConfig {
     pub language_mode: str = "AUTO"
     pub selected_mic_uid: str = ""
     pub show_overlay: bool = true
+    pub hide_dock_on_close: bool = true
     pub auto_learn_memory: bool = true
     pub filler_cleanup: bool = false
     pub sound_cues: bool = true
@@ -84,13 +85,27 @@ pub fn lexicon_path(home: str) -> str {
     std.path.join(app_data_dir(home), "memory.json")
 }
 
+priv fn upgrade_legacy_config_json(raw: str) -> str {
+    let trimmed = raw.trim()
+    if trimmed.contains("\"hide_dock_on_close\"") || !trimmed.ends_with("}") {
+        return trimmed.clone()
+    }
+    let cut = trimmed.len() - 1u64
+    let head = trimmed[0u64..cut].trim()
+    if head == "{" {
+        return "{\"hide_dock_on_close\":true}"
+    }
+    "${head},\"hide_dock_on_close\":true}"
+}
+
 pub fn load_config(path: str) -> AppConfig needs { std.sys.Fs } {
     if !(std.sys.Fs.exists(path) ?? false) {
         return AppConfig {}
     }
     try {
         let raw = std.sys.Fs.read_text(path)?
-        std.json.decode<AppConfig>(raw)?
+        let upgraded = upgrade_legacy_config_json(raw)
+        std.json.decode<AppConfig>(upgraded)?
     } catch {
         std.sys.IoError { .. } => AppConfig {},
         std.Malformed { .. } => AppConfig {},

@@ -32,6 +32,7 @@ pub enum Msg {
     SelectMic { uid: str }
     SelectLanguage { mode: str }
     ToggleOverlay
+    ToggleHideDockOnClose
     ToggleAutoLearn
     ToggleFillerCleanup
     ToggleSoundCues
@@ -246,8 +247,11 @@ pub fn init_app_state(
     let (ox, oy) = quip_voice.platform.overlay_origin(118.0, 30.0)
     s.overlay_x = ox
     s.overlay_y = oy
+    quip_voice.platform.set_dock_visible(s.main_visible || !s.config.hide_dock_on_close)
     quip_voice.platform.set_mic(s.config.selected_mic_uid)
     sync_asr_config_to_bridge(mut s)
+    // Persist upgraded defaults (e.g. hide_dock_on_close) once on startup so config.json stays current.
+    persist_config(s)
     // Prewarm TinyASR so the very first Option hold streams with zero cold-load latency.
     quip_voice.platform.prewarm_asr()
     move s
@@ -349,6 +353,7 @@ priv fn handle_bridge_event(mut s: AppState, ev: quip_voice.platform.BridgeEvent
         }
     } else if ev.kind == quip_voice.platform.EV_TRAY_SHOW {
         s.main_visible = true
+        quip_voice.platform.set_dock_visible(true)
         s.perms = quip_voice.platform.read_permissions()
         refresh_engine_status(mut s)
         quip_voice.platform.activate_app()
@@ -416,6 +421,11 @@ pub fn update_state(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>)
         }
         .ToggleOverlay => {
             s.config.show_overlay = !s.config.show_overlay
+            persist_config(s)
+        }
+        .ToggleHideDockOnClose => {
+            s.config.hide_dock_on_close = !s.config.hide_dock_on_close
+            quip_voice.platform.set_dock_visible(s.main_visible || !s.config.hide_dock_on_close)
             persist_config(s)
         }
         .ToggleAutoLearn => {
@@ -566,10 +576,14 @@ pub fn update_state(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>)
         }
         .HideMainWindow => {
             s.main_visible = false
+            if s.config.hide_dock_on_close {
+                quip_voice.platform.set_dock_visible(false)
+            }
             quip_voice.platform.trim_memory()
         }
         .ShowMainWindow => {
             s.main_visible = true
+            quip_voice.platform.set_dock_visible(true)
             quip_voice.platform.activate_app()
         }
         .RelaunchApp => {

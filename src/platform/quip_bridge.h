@@ -69,6 +69,7 @@ uint64_t quip_bridge_deliver_text(const uint8_t *text, size_t text_len,
                                   uint8_t *out_app, size_t out_app_cap);
 void     quip_bridge_copy_clipboard(const uint8_t *text, size_t text_len);
 void     quip_bridge_set_tray_state(int32_t state);
+void     quip_bridge_set_dock_visible(int32_t visible);
 void     quip_bridge_reveal_path(const uint8_t *path, size_t path_len);
 void     quip_bridge_activate_app(void);
 void     quip_bridge_play_cue(int32_t kind); // 0=start, 1=done, 2=cancel

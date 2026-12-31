@@ -14,10 +14,40 @@ if [ ! -f "$ROOT/assets/AppIcon.icns" ] || [ "$ROOT/scripts/generate_icon.swift"
     swift "$ROOT/scripts/generate_icon.swift" "$ROOT/assets/AppIcon.png" "$ROOT/assets/AppIcon.icns"
 fi
 
+NO_RELAUNCH="${QUIP_NO_RELAUNCH:-0}"
+NO_DOCK="${QUIP_NO_DOCK:-0}"
+for arg in "$@"; do
+    case "$arg" in
+        --no-relaunch) NO_RELAUNCH=1 ;;
+        --no-dock) NO_DOCK=1 ;;
+    esac
+done
+
 echo "==> Checking & building Quip Voice (Blood release)..."
 cd "$ROOT"
 blood check
 blood build quip_voice.main --release -o "$BIN_OUT"
+
+# Detect live instance state (window open vs closed in menu-bar Accessory mode) and stop cleanly
+# BEFORE replacing & re-signing the Mach-O binary on Apple Silicon.
+WAS_RUNNING=0
+WAS_TRAY=0
+OLD_PIDS="$(pgrep -x quip-voice 2>/dev/null || true)"
+if [ -n "$OLD_PIDS" ]; then
+    WAS_RUNNING=1
+    APP_TYPE="$(lsappinfo info -only ApplicationType "Quip" 2>/dev/null || true)"
+    if printf '%s' "$APP_TYPE" | grep -q 'UIElement'; then
+        WAS_TRAY=1
+    elif ps -o command= -p $OLD_PIDS 2>/dev/null | grep -q -- '--tray'; then
+        WAS_TRAY=1
+    fi
+    echo "==> Stopping running Quip instance (tray=$WAS_TRAY) before updating bundle..."
+    kill $OLD_PIDS 2>/dev/null || true
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+        pgrep -x quip-voice >/dev/null 2>&1 || break
+        sleep 0.15
+    done
+fi
 
 cp "$BIN_OUT" "$APP_DIR/Contents/MacOS/quip-voice"
 chmod +x "$APP_DIR/Contents/MacOS/quip-voice"
@@ -46,9 +76,9 @@ cat > "$APP_DIR/Contents/Info.plist" <<'PLIST'
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>0.2.0</string>
+    <string>0.2.1</string>
     <key>CFBundleVersion</key>
-    <string>2</string>
+    <string>3</string>
     <key>LSMinimumSystemVersion</key>
     <string>15.0</string>
     <key>NSHighResolutionCapable</key>
@@ -77,5 +107,26 @@ codesign -dv --verbose=2 "$APP_DIR" 2>&1 | grep -E 'Identifier=|Authority=|Signa
 # Refresh LaunchServices & Finder icon metadata cache so macOS drops any stale blank icon.
 touch "$APP_DIR" "$APP_DIR/Contents/Info.plist"
 /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$APP_DIR" >/dev/null 2>&1 || true
+
+# Ensure Quip.app is pinned in the macOS Dock automatically (idempotent: no duplicates on rebuilds).
+if [ "$NO_DOCK" != "1" ]; then
+    if ! defaults read com.apple.dock persistent-apps 2>/dev/null | grep -Fq "$APP_DIR"; then
+        echo "==> Pinning Quip.app to macOS Dock..."
+        defaults write com.apple.dock persistent-apps -array-add \
+            "<dict><key>tile-data</key><dict><key>file-data</key><dict><key>_CFURLString</key><string>file://$APP_DIR/</string><key>_CFURLStringType</key><integer>15</integer></dict></dict></dict>"
+        killall Dock >/dev/null 2>&1 || true
+    fi
+fi
+
 echo "==> Bundle pronto em: $APP_DIR"
 ls -lh "$APP_DIR/Contents/MacOS/quip-voice"
+
+if [ "$NO_RELAUNCH" != "1" ]; then
+    if [ "$WAS_RUNNING" = "1" ] && [ "$WAS_TRAY" = "1" ]; then
+        echo "==> Relaunching Quip in menu-bar standby mode (--tray)..."
+        open -a "$APP_DIR" --args --tray
+    else
+        echo "==> Launching updated Quip.app..."
+        open "$APP_DIR"
+    fi
+fi

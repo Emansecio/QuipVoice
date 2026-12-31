@@ -11,6 +11,7 @@ test "config and history roundtrip on disk" {
             language_mode: "pt",
             selected_mic_uid: "BuiltInMic",
             show_overlay: true,
+            hide_dock_on_close: false,
             auto_learn_memory: true,
             filler_cleanup: true,
             sound_cues: false,
@@ -20,9 +21,22 @@ test "config and history roundtrip on disk" {
         let loaded = load_config(cfg_p)
         assert loaded.language_mode == "pt"
         assert loaded.selected_mic_uid == "BuiltInMic"
+        assert !loaded.hide_dock_on_close
         assert loaded.filler_cleanup
         assert !loaded.sound_cues
         assert loaded.standby_idle_sec == 90i64
+
+        // Legacy config.json without hide_dock_on_close preserves all fields and defaults hide_dock_on_close to true.
+        let legacy_p = std.path.join(dir.path(), "legacy_config.json")
+        std.sys.write_text(
+            legacy_p,
+            "{\"active_pack_id\":\"en-es-it-pt\",\"language_mode\":\"pt\",\"selected_mic_uid\":\"BuiltInMicrophoneDevice\",\"show_overlay\":true,\"auto_learn_memory\":true,\"filler_cleanup\":true,\"sound_cues\":true,\"standby_idle_sec\":45}",
+        )?
+        let upgraded = load_config(legacy_p)
+        assert upgraded.language_mode == "pt"
+        assert upgraded.selected_mic_uid == "BuiltInMicrophoneDevice"
+        assert upgraded.filler_cleanup
+        assert upgraded.hide_dock_on_close
 
         let hist_p = std.path.join(dir.path(), "history.json")
         let vault = HistoryVault {}
