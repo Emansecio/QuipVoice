@@ -783,6 +783,7 @@ static NSString            *g_focus_bundle_id = @"";
 static NSString            *g_focus_prefix = @"";
 static NSString            *g_focus_suffix = @"";
 static BOOL                 g_focus_editable = NO;
+static BOOL                 g_focus_is_secure = NO;
 static _Atomic uint64_t     g_focus_req_seq = 0;
 static _Atomic uint64_t     g_focus_done_seq = 0;
 static dispatch_semaphore_t g_focus_sem = NULL;
@@ -933,7 +934,8 @@ static BOOL quip_ax_read_string_attr(AXUIElementRef elem, CFStringRef attr, NSSt
     return ok;
 }
 
-static BOOL quip_ax_is_editable(AXUIElementRef elem, NSString *bundleId) {
+static BOOL quip_ax_is_editable(AXUIElementRef elem, NSString *bundleId, BOOL *outSecure) {
+    if (outSecure) *outSecure = NO;
     if (!elem) return NO;
     NSString *role = nil;
     NSString *subrole = nil;
@@ -942,6 +944,7 @@ static BOOL quip_ax_is_editable(AXUIElementRef elem, NSString *bundleId) {
 
     // Never inspect or paste into password fields.
     if ([subrole isEqualToString:@"AXSecureTextField"] || [role isEqualToString:@"AXSecureTextField"]) {
+        if (outSecure) *outSecure = YES;
         return NO;
     }
     if ([role isEqualToString:(NSString *)kAXTextFieldRole] ||
@@ -1031,6 +1034,7 @@ static BOOL quip_ax_read_text_with_fallback(AXUIElementRef elem, NSString **outS
 static void quip_snapshot_focused_field_bg(NSString *appName, NSString *bundleId, uint64_t reqSeq) {
     AXUIElementRef focused = NULL;
     BOOL editable = NO;
+    BOOL isSecure = NO;
     NSString *prefix = @"";
     NSString *suffix = @"";
 
@@ -1041,7 +1045,7 @@ static void quip_snapshot_focused_field_bg(NSString *appName, NSString *bundleId
         if (AXUIElementCopyAttributeValue(sysWide, kAXFocusedUIElementAttribute, &focusedRef) == kAXErrorSuccess && focusedRef) {
             focused = (AXUIElementRef)focusedRef; // retained
             AXUIElementSetMessagingTimeout(focused, 0.12f);
-            editable = quip_ax_is_editable(focused, bundleId);
+            editable = quip_ax_is_editable(focused, bundleId, &isSecure);
             if (editable) {
                 NSString *fullText = nil;
                 CFRange winRange = CFRangeMake(0, 0);
@@ -1074,6 +1078,7 @@ static void quip_snapshot_focused_field_bg(NSString *appName, NSString *bundleId
     g_focus_prefix = prefix;
     g_focus_suffix = suffix;
     g_focus_editable = editable;
+    g_focus_is_secure = isSecure;
     os_unfair_lock_unlock(&g_focus_lock);
 
     if (reqSeq > 0) {
@@ -3994,6 +3999,13 @@ int32_t quip_bridge_get_live_preview(uint8_t *buf, size_t cap) {
     return quip_copy_nsstring(p, buf, cap);
 }
 
+static BOOL quip_should_auto_paste(BOOL isSecure, BOOL axTrusted, size_t textLen,
+                                   NSString *bundleId, NSString *selfBundle, BOOL editable) {
+    if (isSecure || !axTrusted || textLen == 0) return NO;
+    BOOL isSelf = selfBundle.length > 0 && [bundleId isEqualToString:selfBundle];
+    return !isSelf || editable;
+}
+
 uint64_t quip_bridge_deliver_text(const uint8_t *text, size_t text_len,
                                   int32_t auto_watch_corrections,
                                   uint8_t *out_app, size_t out_app_cap) {
@@ -4017,16 +4029,16 @@ uint64_t quip_bridge_deliver_text(const uint8_t *text, size_t text_len,
     os_unfair_lock_lock(&g_focus_lock);
     AXUIElementRef elem = g_focus_elem ? (AXUIElementRef)CFRetain(g_focus_elem) : NULL;
     BOOL editable = g_focus_editable;
+    BOOL isSecure = g_focus_is_secure;
     NSString *appName = [g_focus_app_name copy] ?: @"";
     NSString *bundleId = [g_focus_bundle_id copy] ?: @"";
     NSString *prefix = [g_focus_prefix copy] ?: @"";
     NSString *suffix = [g_focus_suffix copy] ?: @"";
     os_unfair_lock_unlock(&g_focus_lock);
 
-    // Don't paste back into Quip itself unless a text input inside Quip is focused.
+    // Auto-paste into any active app unless focus is a password field or non-editable Quip window.
     NSString *selfBundle = [[NSBundle mainBundle] bundleIdentifier] ?: @"";
-    BOOL canPaste = editable && AXIsProcessTrusted() && str.length > 0 &&
-        !(selfBundle.length > 0 && [bundleId isEqualToString:selfBundle] && !editable);
+    BOOL canPaste = quip_should_auto_paste(isSecure, AXIsProcessTrusted(), str.length, bundleId, selfBundle, editable);
 
     uint32_t mode = QUIP_DELIVER_CLIPBOARD;
     if (canPaste) {
@@ -4043,7 +4055,7 @@ uint64_t quip_bridge_deliver_text(const uint8_t *text, size_t text_len,
         CFRelease(up);
         mode = QUIP_DELIVER_PASTED;
 
-        if (auto_watch_corrections && elem) {
+        if (auto_watch_corrections && editable && elem) {
             quip_begin_correction_watch(elem, bundleId, prefix, suffix, str);
         }
     }
